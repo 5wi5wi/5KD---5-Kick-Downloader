@@ -25,6 +25,11 @@ pub const ACCENT_HOVER_BG: Color32 = Color32::from_rgb(6, 26, 8);
 pub const STATUS_FAILED: Color32 = Color32::from_rgb(248, 113, 113); // #F87171
 pub const STATUS_CANCELED: Color32 = Color32::from_rgb(251, 191, 36); // #FBBF24
 
+// Shared corner-radius tokens
+pub const RADIUS_TRACK: f32 = 4.0;
+pub const RADIUS_CONTROL: f32 = 7.0;
+pub const RADIUS_CARD: f32 = 10.0;
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub enum Tab {
     Downloads,

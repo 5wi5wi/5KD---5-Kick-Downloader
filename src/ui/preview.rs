@@ -861,6 +861,13 @@ impl FiveKdApp {
             Vec2::new(ui.available_width(), track_total_h),
             Sense::click_and_drag(),
         );
+        bar_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Slider,
+                ui.is_enabled(),
+                "Trim time range",
+            )
+        });
 
         let cy = bar_rect.center().y;
         let usable_left = bar_rect.left() + handle_r;

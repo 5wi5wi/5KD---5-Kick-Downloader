@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-30T18:38:00+03:00",
+  "title": "Design System: 5KD — 5wi's Kick Downloader",
+  "extensions": {
+    "colorMeta": {
+      "kick-green": {
+        "role": "primary",
+        "displayName": "Kick Green",
+        "canonical": "#00E701",
+        "tonalRamp": ["#001603", "#061A08", "#004D00", "#008001", "#00B301", "#00E701", "#4DFF4D", "#B3FFB3"]
+      },
+      "void-black": {
+        "role": "neutral",
+        "displayName": "Void Black",
+        "canonical": "#000000",
+        "tonalRamp": ["#000000", "#0D0E10", "#15171A", "#1F2328", "#2E343C", "#484F58", "#8B949E", "#F4F6F8"]
+      },
+      "console-surface": {
+        "role": "neutral",
+        "displayName": "Console Surface",
+        "canonical": "#0D0E10",
+        "tonalRamp": ["#000000", "#0D0E10", "#15171A", "#1F2328", "#2E343C", "#484F58", "#8B949E", "#F4F6F8"]
+      }
+    },
+    "typographyMeta": {
+      "title": { "displayName": "Title", "purpose": "Section headers and tab titles." },
+      "body": { "displayName": "Body", "purpose": "Standard UI copy and controls." },
+      "label": { "displayName": "Telemetry Label", "purpose": "Monospace percentages, frame counts, and timestamps." }
+    },
+    "shadows": [],
+    "motion": [],
+    "breakpoints": []
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary download action button in Kick Green.",
+      "html": "<button class=\"ds-btn-primary\">Download</button>",
+      "css": ".ds-btn-primary { background: #00E701; color: #000000; font-weight: 700; font-size: 12.5px; padding: 6px 14px; border: none; border-radius: 7px; cursor: pointer; } .ds-btn-primary:hover { filter: brightness(1.08); }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Elevated slate action button with 1px hairline border.",
+      "html": "<button class=\"ds-btn-secondary\">Choose Folder</button>",
+      "css": ".ds-btn-secondary { background: #15171A; color: #F4F6F8; font-weight: 700; font-size: 12.5px; padding: 6px 12px; border: 1px solid #1F2328; border-radius: 7px; cursor: pointer; } .ds-btn-secondary:hover { border-color: #2E343C; }"
+    },
+    {
+      "name": "Console Card",
+      "kind": "card",
+      "refersTo": "card-surface",
+      "description": "Flat dark surface container with 1px hairline border.",
+      "html": "<div class=\"ds-card\">Active Queue Item</div>",
+      "css": ".ds-card { background: #0D0E10; color: #F4F6F8; border: 1px solid #1F2328; border-radius: 7px; padding: 12px; font-size: 12.5px; }"
+    },
+    {
+      "name": "Telemetry Progress Bar",
+      "kind": "custom",
+      "refersTo": "card-surface",
+      "description": "8px progress track with Kick Green fill and monospace percentage.",
+      "html": "<div class=\"ds-progress-row\"><div class=\"ds-progress-track\"><div class=\"ds-progress-fill\" style=\"width: 64%\"></div></div><span class=\"ds-progress-pct\"> 64.0%</span></div>",
+      "css": ".ds-progress-row { display: flex; align-items: center; gap: 10px; } .ds-progress-track { flex: 1; height: 8px; background: #15171A; border: 1px solid #1F2328; border-radius: 4px; overflow: hidden; } .ds-progress-fill { height: 100%; background: #00E701; border-radius: 4px; } .ds-progress-pct { font-family: monospace; font-size: 12px; font-weight: 700; color: #F4F6F8; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Broadcast Console",
+    "overview": "5KD is designed with a crisp, high-contrast studio hardware aesthetic built for precision and speed. Operating on a pure-black canvas (#000000) with stepped dark slate surfaces (#0D0E10 and #15171A), the interface strips away visual noise so users can paste a URL, configure time slicing, and monitor real-time frame/duration telemetry at a glance.",
+    "keyCharacteristics": [
+      "Pure flat tonal layering with 1px hairline borders and zero drop shadows.",
+      "Crisp, tactile, and mechanical component feel with compact 7px corners.",
+      "Monospace telemetry readouts for frame counts, percentages, and timestamps.",
+      "Dynamic UI zoom scaling (100%–150%) for high-DPI readability."
+    ],
+    "rules": [
+      { "name": "The 10% Signal Rule", "body": "Kick Green (#00E701) is strictly reserved for primary actions, brand identity, and active progress telemetry—never for large background fills.", "section": "colors" },
+      { "name": "The Tabular Telemetry Rule", "body": "All dynamic numeric readouts (percentages, frame counts, durations, speeds) must use FontFamily::Monospace so numbers never jitter during live updates.", "section": "typography" },
+      { "name": "The Zero-Shadow Rule", "body": "Never add drop shadows or blur effects. Separate overlapping or nested surfaces exclusively with #0D0E10 / #15171A tonal steps and 1px hairline borders.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do use FontFamily::Monospace for all live progress percentages, frame counts, and timestamps.",
+      "Do preserve the #000000 -> #0D0E10 -> #15171A surface hierarchy with 1px #1F2328 borders.",
+      "Do keep UI zoom scaling (100%–150%) functional across all custom-drawn widgets."
+    ],
+    "donts": [
+      "Don't introduce drop shadows, gradients, or glassmorphism blurs.",
+      "Don't use Kick Green (#00E701) for large container backgrounds or body text.",
+      "Don't use proportional fonts for rapidly updating numeric telemetry."
+    ]
+  }
+}

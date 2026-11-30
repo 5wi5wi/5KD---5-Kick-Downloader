@@ -2,7 +2,8 @@ use eframe::egui::{self, Color32, FontFamily, Pos2, Rect, RichText, Rounding, Se
 use std::sync::Arc;
 
 use crate::model::{
-    Tab, ACCENT_GREEN, BG_ELEVATED, BG_SURFACE, BORDER_SUBTLE, TEXT_PRIMARY,
+    Tab, ACCENT_GREEN, BG_ELEVATED, BG_SURFACE, BORDER_SUBTLE, RADIUS_CONTROL, RADIUS_TRACK,
+    TEXT_PRIMARY,
 };
 
 // Shared geometric "5" polyline used for both the in-app brand mark and OS window/taskbar icon
@@ -21,8 +22,8 @@ pub const BRAND_5_PTS: [(f32, f32); 8] = [
 pub fn draw_brand_mark(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::same(7.0), BG_SURFACE);
-    painter.rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.25, ACCENT_GREEN));
+    painter.rect_filled(rect, Rounding::same(RADIUS_CONTROL), BG_SURFACE);
+    painter.rect_stroke(rect, Rounding::same(RADIUS_CONTROL), Stroke::new(1.25, ACCENT_GREEN));
 
     let s = rect.width();
     let ox = rect.min.x;
@@ -137,16 +138,24 @@ pub fn draw_progress_row_colored(ui: &mut egui::Ui, progress: f32, fill_color: C
     ui.horizontal(|ui| {
         let pct_label_w = 50.0;
         let track_w = (ui.available_width() - pct_label_w - 10.0).max(40.0);
-        let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, 8.0), Sense::hover());
+        let (track_rect, track_resp) =
+            ui.allocate_exact_size(Vec2::new(track_w, 8.0), Sense::hover());
+        track_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::ProgressIndicator,
+                ui.is_enabled(),
+                format!("Download progress {}", pct_label.trim()),
+            )
+        });
         let painter = ui.painter();
-        painter.rect_filled(track_rect, Rounding::same(4.0), BG_ELEVATED);
-        painter.rect_stroke(track_rect, Rounding::same(4.0), Stroke::new(1.0, BORDER_SUBTLE));
+        painter.rect_filled(track_rect, Rounding::same(RADIUS_TRACK), BG_ELEVATED);
+        painter.rect_stroke(track_rect, Rounding::same(RADIUS_TRACK), Stroke::new(1.0, BORDER_SUBTLE));
 
         let fill_w = (track_rect.width() * clamped).max(if clamped > 0.0 { 6.0 } else { 0.0 });
         if fill_w > 0.0 {
             let fill_rect =
                 Rect::from_min_size(track_rect.min, Vec2::new(fill_w, track_rect.height()));
-            painter.rect_filled(fill_rect, Rounding::same(4.0), fill_color);
+            painter.rect_filled(fill_rect, Rounding::same(RADIUS_TRACK), fill_color);
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -170,7 +179,7 @@ pub fn styled_secondary_btn(
     egui::Button::new(RichText::new(label).size(12.5).strong().color(text_color))
         .fill(BG_ELEVATED)
         .stroke(Stroke::new(1.0, border))
-        .rounding(Rounding::same(7.0))
+        .rounding(Rounding::same(RADIUS_CONTROL))
         .min_size(min_size)
 }
 

@@ -111,7 +111,7 @@ fn generate_ico_bytes() -> Vec<u8> {
     let mut total_data_size = 0usize;
     for &size in &SIZES {
         let xor_size = (size * size * 4) as usize;
-        let and_row_bytes = ((size + 31) / 32 * 4) as usize;
+        let and_row_bytes = (size.div_ceil(32) * 4) as usize;
         let and_size = and_row_bytes * (size as usize);
         let img_size = 40 + xor_size + and_size;
         image_sizes.push((size, xor_size, and_row_bytes, and_size, img_size));

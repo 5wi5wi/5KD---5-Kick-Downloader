@@ -119,7 +119,7 @@ mod win_proc {
             b"NtResumeProcess\0"
         };
         unsafe {
-            let ntdll = GetModuleHandleA(b"ntdll.dll\0".as_ptr());
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
             if ntdll.is_null() {
                 return false;
             }

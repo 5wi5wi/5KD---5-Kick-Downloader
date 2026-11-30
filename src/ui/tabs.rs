@@ -7,8 +7,8 @@ use crate::extract::looks_like_supported_preview_url;
 use crate::model::{
     DownloadItem, DownloadStatus, Tab, TrimHandle, UpdateReleaseInfo, UpdateState, VodPreviewState,
     ACCENT_GREEN, ACCENT_TINT, BG_CANVAS, BG_ELEVATED, BG_SURFACE, BORDER_HOVER, BORDER_SUBTLE,
-    GITHUB_REPO, INSTALLER_ASSET_NAME, STATUS_CANCELED, STATUS_FAILED, TEXT_MUTED, TEXT_PRIMARY,
-    APP_VERSION,
+    GITHUB_REPO, INSTALLER_ASSET_NAME, RADIUS_CARD, STATUS_CANCELED, STATUS_FAILED, TEXT_MUTED,
+    TEXT_PRIMARY, APP_VERSION,
 };
 use crate::process::{open_output_folder, read_clipboard_text};
 use crate::updater::format_bytes;
@@ -23,7 +23,7 @@ impl FiveKdApp {
     pub(crate) fn render_history_card(&self, ui: &mut egui::Ui, item: &DownloadItem) {
         egui::Frame::none()
             .fill(BG_SURFACE)
-            .rounding(Rounding::same(10.0))
+            .rounding(Rounding::same(RADIUS_CARD))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(egui::Margin::symmetric(16.0, 12.0))
             .show(ui, |ui| {
@@ -329,7 +329,7 @@ impl FiveKdApp {
                 let mut trigger_install = false;
                 egui::Frame::none()
                     .fill(ACCENT_TINT)
-                    .rounding(Rounding::same(10.0))
+                    .rounding(Rounding::same(RADIUS_CARD))
                     .stroke(Stroke::new(1.0, ACCENT_GREEN))
                     .inner_margin(egui::Margin::symmetric(14.0, 9.0))
                     .show(ui, |ui| {
@@ -389,14 +389,17 @@ impl FiveKdApp {
         let folder_selected = self.has_chosen_folder();
         let can_download = folder_selected && !self.url_input.trim().is_empty();
 
-        // 1. Primary URL Bar [Input | Paste | Download] inside single-row horizontal layout
+        // Cohesive Broadcast Console Control Card (URL Input + Stream Options + Output Destination)
+        let mut config_dirty = false;
         egui::Frame::none()
             .fill(BG_SURFACE)
-            .rounding(Rounding::same(10.0))
+            .rounding(Rounding::same(RADIUS_CARD))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(egui::Margin::symmetric(14.0, 10.0))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+
+                // Row 1: Primary URL Bar [Input | Paste | Download]
                 ui.horizontal(|ui| {
                     let paste_w = 72.0;
                     let dl_w = 104.0;
@@ -461,14 +464,18 @@ impl FiveKdApp {
                                 w.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0, 200, 1));
                             }
                             let dl_btn = egui::Button::new(
-                                RichText::new("Download")
-                                    .size(13.5)
-                                    .strong()
-                                    .color(if can_download {
-                                        Color32::BLACK
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
+                                RichText::new(if can_download {
+                                    "▶ Download"
+                                } else {
+                                    "Download"
+                                })
+                                .size(if can_download { 14.0 } else { 13.5 })
+                                .strong()
+                                .color(if can_download {
+                                    Color32::BLACK
+                                } else {
+                                    TEXT_MUTED
+                                }),
                             )
                             .fill(if can_download {
                                 ACCENT_GREEN
@@ -476,9 +483,9 @@ impl FiveKdApp {
                                 BG_ELEVATED
                             })
                             .stroke(Stroke::new(
-                                1.0,
+                                if can_download { 1.5 } else { 1.0 },
                                 if can_download {
-                                    ACCENT_GREEN
+                                    Color32::from_rgb(130, 255, 131)
                                 } else {
                                     BORDER_SUBTLE
                                 },
@@ -486,13 +493,20 @@ impl FiveKdApp {
                             .rounding(Rounding::same(8.0))
                             .min_size(Vec2::new(dl_w, 34.0));
 
-                            ui.add_enabled(can_download, dl_btn)
+                            let resp = ui.add_enabled(can_download, dl_btn)
                                 .on_disabled_hover_text(if !folder_selected {
                                     "Choose an output folder below before downloading"
                                 } else {
                                     "Paste a Kick VOD or clip URL to download"
-                                })
-                                .clicked()
+                                });
+                            if can_download {
+                                ui.painter().rect_stroke(
+                                    resp.rect.expand(2.0),
+                                    Rounding::same(10.0),
+                                    Stroke::new(1.5, Color32::from_rgba_unmultiplied(0, 231, 1, 70)),
+                                );
+                            }
+                            resp.clicked()
                         })
                         .inner;
 
@@ -500,27 +514,18 @@ impl FiveKdApp {
                         self.start_download();
                     }
                 });
-            });
 
-        if let Some((notice, _)) = &self.paste_notice {
-            ui.add_space(4.0);
-            ui.label(RichText::new(notice).size(11.5).color(STATUS_CANCELED));
-        }
+                if let Some((notice, _)) = &self.paste_notice {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(notice).size(11.5).color(STATUS_CANCELED));
+                }
 
-        ui.add_space(12.0);
+                ui.add_space(8.0);
+                let (sep1, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().hline(sep1.x_range(), sep1.center().y, Stroke::new(1.0, BORDER_SUBTLE));
+                ui.add_space(8.0);
 
-        // 1b. VOD Metadata Panel (auto-appears when a Kick VOD/Clip/M3U8 URL is pasted)
-        self.render_vod_metadata_panel(ui);
-
-        // 2. Stream Options Strip (Start Time, End Time, Quality, Format)
-        let mut config_dirty = false;
-        egui::Frame::none()
-            .fill(BG_SURFACE)
-            .rounding(Rounding::same(10.0))
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                // Row 2: Stream Options Strip (Start Time, End Time, Quality, Format)
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
@@ -637,21 +642,13 @@ impl FiveKdApp {
                         }
                     }
                 });
-            });
-        if config_dirty {
-            self.persist_config();
-        }
 
-        ui.add_space(12.0);
+                ui.add_space(8.0);
+                let (sep2, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().hline(sep2.x_range(), sep2.center().y, Stroke::new(1.0, BORDER_SUBTLE));
+                ui.add_space(8.0);
 
-        // 3. Output Destination Row
-        egui::Frame::none()
-            .fill(BG_SURFACE)
-            .rounding(Rounding::same(10.0))
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                // Row 3: Output Destination Row
                 ui.horizontal(|ui| {
                     let btn_w = 114.0;
                     let left_w = (ui.available_width() - btn_w - 12.0).max(100.0);
@@ -718,6 +715,14 @@ impl FiveKdApp {
                     });
                 });
             });
+        if config_dirty {
+            self.persist_config();
+        }
+
+        ui.add_space(12.0);
+
+        // 1b. VOD Metadata Panel (auto-appears when a Kick VOD/Clip/M3U8 URL is pasted)
+        self.render_vod_metadata_panel(ui);
 
         ui.add_space(18.0);
 
@@ -747,17 +752,52 @@ impl FiveKdApp {
                 if self.active_downloads.is_empty() {
                     egui::Frame::none()
                         .fill(BG_SURFACE)
-                        .rounding(Rounding::same(10.0))
+                        .rounding(Rounding::same(RADIUS_CARD))
                         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .inner_margin(egui::Margin::symmetric(16.0, 15.0))
+                        .inner_margin(egui::Margin::symmetric(16.0, 14.0))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            let hint_msg = if folder_selected {
-                                "No active downloads. Paste any Kick VOD URL above to start."
-                            } else {
-                                "Choose an output folder above, then paste any Kick VOD URL to start."
-                            };
-                            ui.label(RichText::new(hint_msg).size(13.0).color(TEXT_MUTED));
+                            ui.horizontal(|ui| {
+                                egui::Frame::none()
+                                    .fill(BG_ELEVATED)
+                                    .rounding(Rounding::same(7.0))
+                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .inner_margin(egui::Margin::same(8.0))
+                                    .show(ui, |ui| {
+                                        draw_nav_icon(
+                                            ui,
+                                            Tab::Downloads,
+                                            16.0,
+                                            if folder_selected {
+                                                ACCENT_GREEN
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                        );
+                                    });
+                                ui.add_space(10.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(if folder_selected {
+                                            "Queue is idle"
+                                        } else {
+                                            "Output folder required"
+                                        })
+                                        .size(13.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(if folder_selected {
+                                            "Paste any Kick VOD, clip, or .m3u8 URL above to start."
+                                        } else {
+                                            "Choose an output folder above, then paste any Kick URL to start."
+                                        })
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
+                            });
                         });
                 } else {
                     let mut toggle_pause_target_id: Option<usize> = None;
@@ -766,7 +806,7 @@ impl FiveKdApp {
                     for item in &self.active_downloads {
                         egui::Frame::none()
                             .fill(BG_SURFACE)
-                            .rounding(Rounding::same(10.0))
+                            .rounding(Rounding::same(RADIUS_CARD))
                             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                             .inner_margin(egui::Margin::same(14.0))
                             .show(ui, |ui| {
@@ -892,16 +932,37 @@ impl FiveKdApp {
                 if self.completed_downloads.is_empty() {
                     egui::Frame::none()
                         .fill(BG_SURFACE)
-                        .rounding(Rounding::same(10.0))
+                        .rounding(Rounding::same(RADIUS_CARD))
                         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .inner_margin(egui::Margin::symmetric(16.0, 15.0))
+                        .inner_margin(egui::Margin::symmetric(16.0, 14.0))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            ui.label(
-                                RichText::new("No completed downloads yet.")
-                                    .size(13.0)
-                                    .color(TEXT_MUTED),
-                            );
+                            ui.horizontal(|ui| {
+                                egui::Frame::none()
+                                    .fill(BG_ELEVATED)
+                                    .rounding(Rounding::same(7.0))
+                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .inner_margin(egui::Margin::same(8.0))
+                                    .show(ui, |ui| {
+                                        draw_nav_icon(ui, Tab::Completed, 16.0, TEXT_MUTED);
+                                    });
+                                ui.add_space(10.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("No recent downloads")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "Completed VODs and clips will appear here with quick folder access.",
+                                        )
+                                        .size(12.0)
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
+                            });
                         });
                 } else {
                     for item in self.completed_downloads.iter().take(5) {
@@ -945,7 +1006,7 @@ impl FiveKdApp {
         let total_rows = self.terminal_logs.len();
         egui::Frame::none()
             .fill(BG_SURFACE)
-            .rounding(Rounding::same(10.0))
+            .rounding(Rounding::same(RADIUS_CARD))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(egui::Margin::same(12.0))
             .show(ui, |ui| {
@@ -1011,7 +1072,7 @@ impl FiveKdApp {
         if self.completed_downloads.is_empty() {
             egui::Frame::none()
                 .fill(BG_SURFACE)
-                .rounding(Rounding::same(10.0))
+                .rounding(Rounding::same(RADIUS_CARD))
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .inner_margin(egui::Margin::same(18.0))
                 .show(ui, |ui| {
@@ -1077,7 +1138,7 @@ impl FiveKdApp {
 
                 egui::Frame::none()
                     .fill(BG_SURFACE)
-                    .rounding(Rounding::same(10.0))
+                    .rounding(Rounding::same(RADIUS_CARD))
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {
@@ -1322,7 +1383,7 @@ impl FiveKdApp {
 
                 egui::Frame::none()
                     .fill(BG_SURFACE)
-                    .rounding(Rounding::same(10.0))
+                    .rounding(Rounding::same(RADIUS_CARD))
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {
@@ -1347,7 +1408,7 @@ impl FiveKdApp {
 
                 egui::Frame::none()
                     .fill(BG_SURFACE)
-                    .rounding(Rounding::same(10.0))
+                    .rounding(Rounding::same(RADIUS_CARD))
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {
@@ -1374,7 +1435,7 @@ impl FiveKdApp {
 
                 egui::Frame::none()
                     .fill(BG_SURFACE)
-                    .rounding(Rounding::same(10.0))
+                    .rounding(Rounding::same(RADIUS_CARD))
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {

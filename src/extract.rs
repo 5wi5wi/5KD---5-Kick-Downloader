@@ -402,12 +402,10 @@ pub fn sanitize_filename(raw_title: &str, fallback: &str) -> String {
     let mut last_was_space = false;
 
     for ch in raw_title.chars() {
-        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-            if !last_was_space && !cleaned.is_empty() {
-                cleaned.push(' ');
-                last_was_space = true;
-            }
-        } else if ch.is_whitespace() {
+        if ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
             if !last_was_space && !cleaned.is_empty() {
                 cleaned.push(' ');
                 last_was_space = true;
@@ -499,7 +497,7 @@ pub fn build_output_filepath(
     first_candidate.display().to_string()
 }
 
-pub fn non_empty_str<'a>(val: Option<&'a Value>) -> Option<&'a str> {
+pub fn non_empty_str(val: Option<&Value>) -> Option<&str> {
     val.and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())

@@ -114,7 +114,7 @@ pub fn format_hms_input(secs: f64) -> String {
     let h = total_s / 3600;
     let m = (total_s % 3600) / 60;
     let s = total_s % 60;
-    if ms < 50 || ms > 950 {
+    if !(50..=950).contains(&ms) {
         let whole = clamped.round() as u64;
         format!("{:02}:{:02}:{:02}", whole / 3600, (whole % 3600) / 60, whole % 60)
     } else {
@@ -156,7 +156,7 @@ pub fn format_with_commas(n: u64) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(b as char);
@@ -663,7 +663,7 @@ pub fn extract_ffmpeg_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
         let boundary_ok = pos == 0 || search.as_bytes()[pos - 1].is_ascii_whitespace();
         let after = &search[pos + key.len()..];
         if boundary_ok {
-            let val = after.trim_start().split_whitespace().next()?;
+            let val = after.split_whitespace().next()?;
             return Some(val);
         }
         search = after;
