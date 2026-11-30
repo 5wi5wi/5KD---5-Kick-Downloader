@@ -18,6 +18,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build (${{ matrix.platform_name }})
@@ -218,8 +222,9 @@ jobs:
             | **macOS** | Intel (x86_64) | `5KD-macos-x86_64.tar.gz` |
 
             ## What's Changed
-            - feat/pause-resume-downloads: add Pause/Resume button in Active Queue to suspend and resume ongoing VOD/clip downloads across Windows, Linux, and macOS
-            - feat/gpl3-license: add GNU GPL-3.0 license file, Cargo metadata, README license section, and About tab license card
+            - feat/ui-console-layout: consolidate Downloads tab controls (URL input, time-slicing, quality/format, output folder) into one cohesive Broadcast Console card
+            - feat/ui-polish-a11y: upgrade Active Queue & Recent Downloads empty states, amplify active Download CTA, unify corner-radius tokens, and add AccessKit labels to custom widgets
+            - perf/rust-refactors: resolve clippy warnings across extraction, probing, updater, process, and build scripts
           files: |
             release-assets/*
           draft: false
