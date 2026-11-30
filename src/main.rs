@@ -35,6 +35,7 @@ const PREFIXES_URL: &str =
     "https://raw.githubusercontent.com/mortyobnoxious/kickvod-extractor/refs/heads/main/prefixes.json";
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_TERMINAL_LOGS: usize = 1500;
+const MAX_COMPLETED_DOWNLOADS: usize = 200;
 
 // Refined pure-black palette with 60-30-10 discipline
 const BG_CANVAS: Color32 = Color32::BLACK; // #000000
@@ -380,8 +381,7 @@ struct DownloadItem {
     url: String,
     output_path: String,
     saved_file_path: Option<String>,
-    resolution: &'static str,
-    format: &'static str,
+    specs: String,
     progress: f32,
     status_text: String,
     last_status_text: String,
@@ -3692,6 +3692,7 @@ struct FiveKdApp {
     current_tab: Tab,
     zoom_percent: u32,         // 100 to 150
     applied_zoom_percent: u32, // Avoids redundant set_zoom_factor calls every frame
+    zoom_label: String,        // Cached "100%" text, rebuilt only when zoom changes
     url_input: String,
     start_time: String,
     end_time: String,
@@ -3814,6 +3815,7 @@ impl FiveKdApp {
             current_tab: Tab::Downloads,
             zoom_percent: cfg.zoom_percent,
             applied_zoom_percent: 0, // Applies saved zoom_percent on the very first frame
+            zoom_label: format!("{}%", cfg.zoom_percent),
             url_input: String::new(),
             start_time: String::new(),
             end_time: String::new(),
@@ -3961,6 +3963,14 @@ impl FiveKdApp {
         self.terminal_logs.push_back(line);
     }
 
+    /// Insert a finished download at the front (newest first), keeping the list bounded.
+    fn push_completed(&mut self, item: DownloadItem) {
+        self.completed_downloads.insert(0, item);
+        if self.completed_downloads.len() > MAX_COMPLETED_DOWNLOADS {
+            self.completed_downloads.truncate(MAX_COMPLETED_DOWNLOADS);
+        }
+    }
+
     fn has_chosen_folder(&self) -> bool {
         !self.output_path.trim().is_empty()
     }
@@ -4023,7 +4033,7 @@ impl FiveKdApp {
             ));
             item.status = DownloadStatus::Canceled;
             item.status_text = "Canceled by user".to_string();
-            self.completed_downloads.insert(0, item);
+            self.push_completed(item);
         }
     }
 
@@ -4304,8 +4314,7 @@ impl FiveKdApp {
             url: raw_url.clone(),
             output_path: custom_out.clone(),
             saved_file_path: None,
-            resolution: res.short_label(),
-            format: ext.upper(),
+            specs: format!("{} · {}", res.short_label(), ext.upper()),
             progress: 0.0,
             status_text: initial_status.clone(),
             last_status_text: initial_status,
@@ -4628,7 +4637,7 @@ impl FiveKdApp {
                         };
                         item.saved_file_path = saved_path;
                         item.status_text = msg;
-                        self.completed_downloads.insert(0, item);
+                        self.push_completed(item);
                     }
                 }
                 WorkerEvent::VodPreviewReady {
@@ -5764,7 +5773,7 @@ impl FiveKdApp {
                                 );
                                 ui.label(RichText::new("·").size(12.0).color(TEXT_MUTED));
                                 ui.label(
-                                    RichText::new(format!("{} · {}", item.resolution, item.format))
+                                    RichText::new(item.specs.as_str())
                                         .size(11.5)
                                         .family(FontFamily::Monospace)
                                         .color(TEXT_MUTED),
@@ -5822,6 +5831,7 @@ impl eframe::App for FiveKdApp {
         if self.zoom_percent != self.applied_zoom_percent {
             ctx.set_zoom_factor(self.zoom_percent as f32 / 100.0);
             self.applied_zoom_percent = self.zoom_percent;
+            self.zoom_label = format!("{}%", self.zoom_percent);
         }
 
         // Expire transient paste feedback cleanly without continuous polling
@@ -6026,7 +6036,7 @@ impl eframe::App for FiveKdApp {
                                         }
 
                                         ui.label(
-                                            RichText::new(format!("{}%", self.zoom_percent))
+                                            RichText::new(self.zoom_label.as_str())
                                                 .size(11.5)
                                                 .family(FontFamily::Monospace)
                                                 .color(ACCENT_GREEN),
@@ -6630,10 +6640,7 @@ impl eframe::App for FiveKdApp {
                                             ui.add_space(6.0);
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    RichText::new(format!(
-                                                        "{} · {}",
-                                                        item.resolution, item.format
-                                                    ))
+                                                    RichText::new(item.specs.as_str())
                                                     .size(11.5)
                                                     .family(FontFamily::Monospace)
                                                     .color(ACCENT_GREEN),
