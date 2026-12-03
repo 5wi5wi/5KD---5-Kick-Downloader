@@ -149,15 +149,35 @@ To cross-compile for the other macOS architecture on the same Mac, add the targe
 
 ---
 
+### Android (`.apk`)
+
+5KD includes a self-contained native Android app in **`android/`** (Kotlin + Jetpack Compose Material 3, Android 8.0+ / API 26+) that requires **no external `yt-dlp` or `ffmpeg` binaries**. It includes the integrated Kick VOD/Clip/Subscriber-Only extractor, 8-thread concurrent HLS downloader, native `.MP4`/`.M4A`/`.MKV`/`.TS` remuxer, interactive Trim range slider, Android Share Sheet integration, Background Foreground Service, and SHA-256 verified in-app APK updates.
+
+#### Option 1: GitHub Actions Automated `.apk` Compiler
+Pushing a release tag (`v*`, `*v`) or triggering **Multi-Platform Release Build** manually compiles, unit-tests, signs, verifies (`apksigner`), and publishes **`5KD-android-universal.apk`** alongside all desktop packages and `SHA256SUMS.txt`.
+
+*(Optional: to sign release APKs with your persistent personal release key across upgrades, add repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`. If omitted, CI automatically generates a valid signing key so every build produces an installable APK.)*
+
+#### Option 2: Local Gradle Build
+Requires JDK 17, Android SDK Platform 35, and Gradle 8.10.2 (or open `android/` directly in Android Studio):
+```bash
+cd android
+gradle testReleaseUnitTest
+gradle assembleRelease
+```
+The compiled APK is output to **`android/app/build/outputs/apk/release/app-release.apk`**.
+
+---
+
 ## Usage
 
-1. **Select an Output Folder**: Click **Choose Folder** in the `Output Folder` bar to pick where your downloaded VODs and clips will be saved (remembered automatically on future launches).
+1. **Select an Output Folder**: Click **Choose Folder** in the `Output Folder` bar to pick where your downloaded VODs and clips will be saved (remembered automatically on future launches). On Android, downloads save directly to `Movies/5KD` (or `Music/5KD` for Audio Only) by default, with optional custom SAF folder selection.
 2. **Configure Options (Optional)**:
-   - Enter **Start (`-ss`)** and/or **End (`-to`)** in `HH:MM:SS` format to clip a specific segment.
+   - Enter **Start (`-ss`)** and/or **End (`-to`)** in `HH:MM:SS` format to clip a specific segment, or drag the dual-handle **Trim** slider on the preview card.
    - Select your desired **Quality** (`1080p60 (Source)` by default) and **Format** (`.MKV`, `.MP4`, or `.TS`).
 3. **Paste URL & Download**:
-   - Paste any Kick VOD URL (`https://kick.com/channel/videos/uuid`), Clip URL, or direct `.m3u8` URL into the top input bar (or click **Paste**) and click **Download**.
-   - Track exact 1-decimal percentage, frame progress, elapsed/total timestamp, and speed in **Active Queue**, or inspect live logs in the **Terminal** tab.
+   - Paste any Kick VOD URL (`https://kick.com/channel/videos/uuid`), Clip URL, or direct `.m3u8` URL into the top input bar (or click **Paste**, or use Android's **Share → 5KD**) and click **Download**.
+   - Track exact 1-decimal percentage, progress, elapsed/total timestamp, and speed in **Active Queue**, or inspect live logs in the **Terminal** tab.
    - Click **Pause** / **Resume** to suspend or continue an active download, or **Cancel** at any time to cleanly terminate it.
 
 ---
@@ -165,14 +185,17 @@ To cross-compile for the other macOS architecture on the same Mac, add the targe
 ## Project Structure
 
 ```text
-├── Cargo.toml                     # Rust crate manifest & dependencies (eframe, egui, reqwest, rfd, serde, serde_json, arboard)
+├── Cargo.toml                     # Rust desktop crate manifest & dependencies
 ├── LICENSE                        # GNU General Public License v3.0 (GPL-3.0)
 ├── build.rs                       # Embeds multi-size geometric 5KD .ico on Windows & injects build version/repo metadata
 ├── installer.iss                  # Inno Setup 6 Windows Setup Wizard installer script
 ├── build_release.bat              # One-click Windows release binary & setup installer builder
-├── .github/workflows/release.yml  # Multi-platform GitHub Release CI workflow (Windows, Linux, macOS)
-├── src/
-│   └── main.rs                    # Native Rust GUI, Kick VOD/Clip extractor, stream prober, progress engine, & auto-updater
+├── .github/workflows/release.yml  # Multi-platform GitHub Release CI workflow (Windows, Linux, macOS, Android .apk)
+├── src/                           # Native Rust desktop app (GUI, extractor, HLS prober, progress engine, updater)
+├── android/                       # Native Kotlin + Jetpack Compose Android app & Gradle .apk build project
+│   ├── build.gradle.kts           # Root Android Gradle configuration
+│   ├── settings.gradle.kts        # Gradle settings
+│   └── app/                       # Android app module (core engine, foreground service, Compose UI, unit tests)
 └── public/
     └── assets/                    # Geometric SVG app icon (5kd-icon.svg) & visual assets
 ```

@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-kick-green: #00e701;
+  --color-kick-green-tint: #001603;
+  --color-kick-green-hover: #061a08;
+  --color-void-black: #000000;
+  --color-console-surface: #0d0e10;
+  --color-elevated-panel: #15171a;
+  --color-hairline-border: #1f2328;
+  --color-hover-border: #2e343c;
+  --color-crisp-white: #f4f6f8;
+  --color-slate-muted: #8b949e;
+  --color-signal-failed: #f87171;
+  --color-signal-canceled: #fbbf24;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #000000;
+    color: #f4f6f8;
+    font-family: var(--font-sans);
+    color-scheme: dark;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2e343c #0d0e10;
+  }
+}
+
+.tabular-telemetry {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Dual-handle range trim input styling */
+input[type="range"].trim-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  pointer-events: none;
+}
+
+input[type="range"].trim-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  pointer-events: auto;
+  height: 16px;
+  width: 16px;
+  border-radius: 4px;
+  background: #00e701;
+  border: 2px solid #000000;
+  cursor: ew-resize;
+}
+
+input[type="range"].trim-slider::-moz-range-thumb {
+  pointer-events: auto;
+  height: 16px;
+  width: 16px;
+  border-radius: 4px;
+  background: #00e701;
+  border: 2px solid #000000;
+  cursor: ew-resize;
+}

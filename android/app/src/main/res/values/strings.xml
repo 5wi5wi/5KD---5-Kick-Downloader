@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">5KD</string>
+    <string name="app_full_name">5KD — 5wi\'s Kick Downloader</string>
+    <string name="download_channel_name">Active Downloads</string>
+    <string name="download_channel_desc">Shows live download progress for Kick VODs and clips</string>
+</resources>

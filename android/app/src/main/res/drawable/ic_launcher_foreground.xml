@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle inner border frame inside adaptive safe zone -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M31,21 L77,21 Q87,21 87,31 L87,77 Q87,87 77,87 L31,87 Q21,87 21,77 L21,31 Q21,21 31,21 Z"
+        android:strokeWidth="2.8"
+        android:strokeColor="#00E701" />
+    <!-- Geometric "5" brand mark matching public/assets/5kd-icon.svg -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M68,36.5 L42.5,36.5 L42.5,52.5 L62,52.5 L68,57.5 L68,66.2 L62,70.6 L41.8,70.6"
+        android:strokeWidth="7.6"
+        android:strokeColor="#00E701"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

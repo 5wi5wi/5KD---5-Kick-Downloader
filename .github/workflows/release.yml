@@ -154,9 +154,115 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-android:
+    name: Build (Android Universal APK)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Resolve Build Metadata (Version & Repo)
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ -n "${{ github.event.inputs.tag_name }}" ]; then
+            TAG="${{ github.event.inputs.tag_name }}"
+          else
+            TAG="1.0v"
+          fi
+          echo "FIVEKD_RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "FIVEKD_GITHUB_REPO=${{ github.repository }}" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 35 & Build Tools
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Configure APK Release Signing Keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS_SECRET: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${RUNNER_TEMP}/fivekd-release.jks"
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS_SECRET" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS_SECRET" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${KEY_PASS_SECRET:-$KEYSTORE_PASS}" >> "$GITHUB_ENV"
+          else
+            echo "No custom signing secrets configured; generating CI release signing keystore..."
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias fivekd \
+              -storepass fivekd-ci-release \
+              -keypass fivekd-ci-release \
+              -dname "CN=5KD Android, OU=5wi, O=5KD, L=Internet, ST=NA, C=US"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=fivekd-ci-release" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=fivekd" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=fivekd-ci-release" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run Android Unit Tests
+        working-directory: android
+        run: gradle testReleaseUnitTest --no-daemon
+
+      - name: Compile Release APK (.apk)
+        working-directory: android
+        run: gradle assembleRelease --no-daemon
+
+      - name: Package & Verify Signed Release APK
+        shell: bash
+        run: |
+          mkdir -p dist
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_SRC" ]; then
+            APK_SRC="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          fi
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            echo "Error: Release APK was not generated"
+            exit 1
+          fi
+          cp "$APK_SRC" "dist/5KD-android-universal.apk"
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --print-certs "dist/5KD-android-universal.apk"
+          ls -lh "dist/5KD-android-universal.apk"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-android-universal
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish Multi-Platform GitHub Release
-    needs: build
+    needs: [build, build-android]
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform artifacts
@@ -220,11 +326,13 @@ jobs:
             | **Linux** | x86_64 (64-bit) | `5KD-linux-x86_64.tar.gz` |
             | **macOS** | Apple Silicon (M1–M4) | `5KD-macos-arm64.tar.gz` |
             | **macOS** | Intel (x86_64) | `5KD-macos-x86_64.tar.gz` |
+            | **Android** | Universal (Android 8.0+) | `5KD-android-universal.apk` |
 
             ## What's Changed
+            - feat/android-app: add native Kotlin + Jetpack Compose Material 3 Android app with integrated Kick VOD/Clip extractor, 8-thread HLS downloader, native MP4/M4A/MKV/TS remuxing, Trim slider, Share Sheet receiver, Foreground Service, and SHA-256 verified APK updater
+            - ci/apk-compiler: add automated Android Release APK compiler and signing pipeline to GitHub Actions releasing `5KD-android-universal.apk`
             - feat/ui-console-layout: consolidate Downloads tab controls (URL input, time-slicing, quality/format, output folder) into one cohesive Broadcast Console card
             - feat/ui-polish-a11y: upgrade Active Queue & Recent Downloads empty states, amplify active Download CTA, unify corner-radius tokens, and add AccessKit labels to custom widgets
-            - perf/rust-refactors: resolve clippy warnings across extraction, probing, updater, process, and build scripts
           files: |
             release-assets/*
           draft: false
