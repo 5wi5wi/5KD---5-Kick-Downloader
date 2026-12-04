@@ -217,7 +217,12 @@ jobs:
             echo "ANDROID_KEY_ALIAS=$KEY_ALIAS_SECRET" >> "$GITHUB_ENV"
             echo "ANDROID_KEY_PASSWORD=${KEY_PASS_SECRET:-$KEYSTORE_PASS}" >> "$GITHUB_ENV"
           else
-            echo "No custom signing secrets configured; generating CI release signing keystore..."
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not configured. Using a temporary CI keystore, which prevents in-place Android upgrades over previous releases (users must uninstall first)."
+            {
+              echo "### Android APK Signing Notice"
+              echo "This build used a temporary CI keystore because \`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, and \`ANDROID_KEY_ALIAS\` repository secrets are not set."
+              echo "Android will block in-place upgrades over older releases until you add a persistent release keystore to **Settings -> Secrets and variables -> Actions**."
+            } >> "$GITHUB_STEP_SUMMARY"
             keytool -genkeypair -v \
               -keystore "$KEYSTORE_FILE" \
               -storetype PKCS12 \

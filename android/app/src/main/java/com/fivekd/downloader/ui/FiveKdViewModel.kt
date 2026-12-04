@@ -670,9 +670,15 @@ class FiveKdViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun installDownloadedApk(apkPath: String) {
-        val res = GitHubUpdater.launchApkInstaller(getApplication(), File(apkPath))
-        res.onFailure { err ->
-            showMessage(err.message ?: "Unable to launch installer")
+        val tagName = (_uiState.value.updateState as? UpdateState.ReadyToInstall)?.tagName
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = GitHubUpdater.launchApkInstaller(getApplication(), File(apkPath), tagName)
+            res.onFailure { err ->
+                val msg = err.message ?: "Unable to launch installer"
+                pushLog("[updater] $msg")
+                _uiState.update { it.copy(updateState = UpdateState.Error(msg)) }
+                showMessage(msg)
+            }
         }
     }
 }

@@ -1,9 +1,14 @@
 package com.fivekd.downloader.core
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.fivekd.downloader.BuildConfig
@@ -12,6 +17,7 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
@@ -352,8 +358,118 @@ object GitHubUpdater {
         }
     }
 
-    fun launchApkInstaller(context: Context, apkFile: File): Result<Unit> {
+    @Suppress("DEPRECATION")
+    private fun extractCertSha256Set(pkgInfo: PackageInfo?): Set<String> {
+        if (pkgInfo == null) return emptySet()
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = pkgInfo.signingInfo ?: return emptySet()
+            if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory
+            }
+        } else {
+            pkgInfo.signatures
+        } ?: return emptySet()
+
+        val md = MessageDigest.getInstance("SHA-256")
+        return sigs.map { sig ->
+            md.reset()
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hasMatchingSigningCert(context: Context, apkFile: File): Boolean? {
         return try {
+            val pm = context.packageManager
+            val installedInfo: PackageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            } else {
+                pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+            }
+
+            val archiveInfo: PackageInfo? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(
+                    apkFile.absolutePath,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+            } else {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNATURES)
+            }
+
+            if (archiveInfo == null) return null
+            if (archiveInfo.packageName != context.packageName) return false
+
+            val installedCerts = extractCertSha256Set(installedInfo)
+            val archiveCerts = extractCertSha256Set(archiveInfo)
+            if (installedCerts.isEmpty() || archiveCerts.isEmpty()) return null
+            installedCerts.intersect(archiveCerts).isNotEmpty()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun exportApkToDownloads(context: Context, apkFile: File, tagName: String?): String? {
+        val cleanTag = tagName?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { KickExtractor.sanitizeFilename(it, "update") }
+        val displayName = if (cleanTag != null) "5KD-$cleanTag.apk" else "5KD-update.apk"
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        FileInputStream(apkFile).use { input -> input.copyTo(out) }
+                    } ?: return null
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    "Downloads/$displayName"
+                } catch (e: Exception) {
+                    resolver.delete(uri, null, null)
+                    null
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!dlDir.exists()) dlDir.mkdirs()
+                val dest = File(dlDir, displayName)
+                apkFile.copyTo(dest, overwrite = true)
+                "Downloads/$displayName"
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun launchApkInstaller(context: Context, apkFile: File, tagName: String? = null): Result<Unit> {
+        return try {
+            val certsMatch = hasMatchingSigningCert(context, apkFile)
+            if (certsMatch == false) {
+                val savedPath = exportApkToDownloads(context, apkFile, tagName)
+                val msg = if (savedPath != null) {
+                    "New APK uses a different signing key, so Android blocks direct upgrade. Saved verified APK to $savedPath — uninstall 5KD first, then install it from Files."
+                } else {
+                    "New APK uses a different signing key, so Android blocks direct upgrade. Uninstall 5KD first and install the release APK from GitHub."
+                }
+                return Result.failure(IllegalStateException(msg))
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                 !context.packageManager.canRequestPackageInstalls()
             ) {
