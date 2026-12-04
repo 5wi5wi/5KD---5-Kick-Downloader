@@ -166,8 +166,8 @@ async function fetchJsonCandidate(
     const resp = await fetch(url, {
       headers: {
         "User-Agent": CHROME_UA,
-        Accept: "application/json",
-        Origin: "https://kick.com",
+        Accept: "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
         Referer: "https://kick.com/",
       },
       signal: AbortSignal.timeout(12000),
@@ -443,15 +443,87 @@ function extractCategory(obj: Record<string, unknown> | null | undefined): strin
   return nonEmpty(obj, "category");
 }
 
+function extractUrlsFromSrcset(raw: string | null): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim().split(/\s+/)[0]?.trim() ?? "")
+    .filter((u) => u.startsWith("http://") || u.startsWith("https://"));
+}
+
+function collectThumbUrls(...objs: Array<Record<string, unknown> | null | undefined>): string[] {
+  const out = new Set<string>();
+  const add = (candidate: string | null) => {
+    const t = candidate?.trim() ?? "";
+    if (t.startsWith("http://") || t.startsWith("https://")) out.add(t);
+  };
+  const visit = (obj: Record<string, unknown> | null | undefined, depth: number) => {
+    if (!obj || depth > 2) return;
+    add(nonEmpty(obj, "thumbnail_url"));
+    add(nonEmpty(obj, "thumb"));
+    add(nonEmpty(obj, "thumb_url"));
+    if (obj.thumbnail && typeof obj.thumbnail === "object" && !Array.isArray(obj.thumbnail)) {
+      const t = obj.thumbnail as Record<string, unknown>;
+      add(nonEmpty(t, "src"));
+      add(nonEmpty(t, "url"));
+      extractUrlsFromSrcset(nonEmpty(t, "srcset")).forEach(add);
+      extractUrlsFromSrcset(nonEmpty(t, "responsive")).forEach(add);
+    } else {
+      add(nonEmpty(obj, "thumbnail"));
+    }
+    if (depth < 2) {
+      if (obj.livestream && typeof obj.livestream === "object") {
+        visit(obj.livestream as Record<string, unknown>, depth + 1);
+      }
+      if (obj.video && typeof obj.video === "object") {
+        visit(obj.video as Record<string, unknown>, depth + 1);
+      }
+    }
+  };
+  for (const o of objs) visit(o, 0);
+  return [...out];
+}
+
 function extractThumb(obj: Record<string, unknown> | null | undefined): string | null {
-  if (!obj) return null;
-  const direct = nonEmpty(obj, "thumbnail_url");
-  if (direct) return direct;
-  if (obj.thumbnail && typeof obj.thumbnail === "object") {
-    const t = obj.thumbnail as Record<string, unknown>;
-    return nonEmpty(t, "src") ?? nonEmpty(t, "url");
+  return collectThumbUrls(obj)[0] ?? null;
+}
+
+function extractDirectSource(...objs: Array<Record<string, unknown> | null | undefined>): string | null {
+  const findIn = (obj: Record<string, unknown> | null | undefined, depth: number): string | null => {
+    if (!obj || depth > 2) return null;
+    for (const key of ["source", "playback_url", "stream_url", "m3u8_url"]) {
+      const val = nonEmpty(obj, key);
+      if (val && (val.startsWith("https://") || val.startsWith("http://"))) return val;
+    }
+    if (depth < 2) {
+      if (obj.video && typeof obj.video === "object") {
+        const v = findIn(obj.video as Record<string, unknown>, depth + 1);
+        if (v) return v;
+      }
+      if (obj.livestream && typeof obj.livestream === "object") {
+        const l = findIn(obj.livestream as Record<string, unknown>, depth + 1);
+        if (l) return l;
+      }
+    }
+    return null;
+  };
+  for (const o of objs) {
+    const found = findIn(o, 0);
+    if (found) return found;
   }
-  return nonEmpty(obj, "thumbnail");
+  return null;
+}
+
+function extractThumbIds(thumb: string): [string, string] | null {
+  const normalized = thumb.replace(/\\\//g, "/").replace(/%2f/gi, "/");
+  const marker = "video_thumbnails/";
+  const idx = normalized.indexOf(marker);
+  if (idx < 0) return null;
+  const rest = normalized.slice(idx + marker.length).split(/[?#\s,"]/)[0] ?? "";
+  const parts = rest.split("/");
+  const session = parts[0]?.trim() ?? "";
+  const segment = parts[1]?.trim() ?? "";
+  return session && segment ? [session, segment] : null;
 }
 
 function extractViews(obj: Record<string, unknown> | null | undefined): number | null {
@@ -611,18 +683,100 @@ async function extractKickStream(rawUrl: string): Promise<{ meta: ExtractedMeta;
     // fallback to v2 channel listing
   }
 
-  if (!vodObj && user) {
+  let v1ChannelMatched: Record<string, unknown> | null = null;
+
+  const extractArray = (payload: unknown): Record<string, unknown>[] => {
+    if (Array.isArray(payload)) return payload as Record<string, unknown>[];
+    if (payload && typeof payload === "object") {
+      const obj = payload as Record<string, unknown>;
+      for (const k of ["data", "videos", "previous_livestreams"]) {
+        if (Array.isArray(obj[k])) return obj[k] as Record<string, unknown>[];
+      }
+    }
+    return [];
+  };
+
+  const findMatch = (items: Record<string, unknown>[]): Record<string, unknown> | null => {
+    const uuidMs = uuidPrefixTimestampMs(uuid);
+    const lowerUuid = uuid.toLowerCase();
+    let timeFallback: Record<string, unknown> | null = null;
+    for (const item of items) {
+      const innerVid = (item.video as Record<string, unknown>) ?? null;
+      const directMatch =
+        nonEmpty(item, "vod_id")?.toLowerCase() === lowerUuid ||
+        nonEmpty(item, "uuid")?.toLowerCase() === lowerUuid ||
+        nonEmpty(innerVid, "uuid")?.toLowerCase() === lowerUuid ||
+        nonEmpty(innerVid, "vod_id")?.toLowerCase() === lowerUuid;
+      if (directMatch) return item;
+      if (!timeFallback && uuidMs > 0) {
+        for (const ds of [
+          nonEmpty(innerVid, "created_at"),
+          nonEmpty(item, "created_at"),
+          nonEmpty(item, "start_time"),
+        ]) {
+          if (!ds) continue;
+          const dt = parseKickUtc(ds);
+          if (dt && Math.abs(dt.timestampMs - uuidMs) < 30_000) {
+            timeFallback = item;
+            break;
+          }
+        }
+      }
+    }
+    return timeFallback;
+  };
+
+  const resolveInnerV1 = async (matched: Record<string, unknown> | null) => {
+    if (!matched || extractDirectSource(vodObj, matched)) return;
+    const innerVid = (matched.video as Record<string, unknown>) ?? null;
+    const ids = new Set(
+      [nonEmpty(innerVid, "uuid"), nonEmpty(matched, "vod_id"), nonEmpty(matched, "uuid")].filter(
+        (x): x is string => Boolean(x) && x !== uuid
+      )
+    );
+    for (const innerUuid of ids) {
+      try {
+        const innerRes = await getKickJson(
+          `https://kick.com/api/v1/video/${encodeURIComponent(innerUuid)}`,
+          logs
+        );
+        if (innerRes.data && typeof innerRes.data === "object" && !Array.isArray(innerRes.data)) {
+          vodViaProxy = vodViaProxy || innerRes.viaProxy;
+          vodObj = innerRes.data as Record<string, unknown>;
+          break;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const needChannelLookup =
+    Boolean(user) &&
+    (!vodObj ||
+      (!extractDirectSource(vodObj) && !collectThumbUrls(vodObj).some((u) => extractThumbIds(u) !== null)));
+
+  if (needChannelLookup) {
     logs.push(`[extractor] Querying v2 channel videos for '${user}' (UUIDv7 lookup)...`);
-    let items: Record<string, unknown>[] = [];
     try {
       const res = await getKickJson(
         `https://kick.com/api/v2/channels/${encodeURIComponent(user)}/videos`,
         logs
       );
       vodViaProxy = vodViaProxy || res.viaProxy;
-      if (Array.isArray(res.data)) items = res.data as Record<string, unknown>[];
+      v2Matched = findMatch(extractArray(res.data));
     } catch (err) {
       apiErr = err instanceof Error ? err.message : "v2 lookup failed";
+    }
+
+    await resolveInnerV1(v2Matched);
+
+    const needV1Channel =
+      (!vodObj && !v2Matched) ||
+      (!extractDirectSource(vodObj, v2Matched) &&
+        !collectThumbUrls(vodObj, v2Matched).some((u) => extractThumbIds(u) !== null));
+
+    if (needV1Channel) {
       try {
         const res = await getKickJson(
           `https://kick.com/api/v1/channels/${encodeURIComponent(user)}`,
@@ -631,57 +785,21 @@ async function extractKickStream(rawUrl: string): Promise<{ meta: ExtractedMeta;
         vodViaProxy = vodViaProxy || res.viaProxy;
         const ch = res.data as Record<string, unknown>;
         if (Array.isArray(ch.previous_livestreams)) {
-          items = ch.previous_livestreams as Record<string, unknown>[];
+          v1ChannelMatched = findMatch(ch.previous_livestreams as Record<string, unknown>[]);
+          await resolveInnerV1(v1ChannelMatched);
         }
       } catch {
         // ignore
       }
     }
-
-    const uuidMs = uuidPrefixTimestampMs(uuid);
-    for (const item of items) {
-      const innerVid = (item.video as Record<string, unknown>) ?? null;
-      const directMatch = nonEmpty(item, "vod_id") === uuid || nonEmpty(innerVid, "uuid") === uuid;
-      let timeMatch = false;
-      if (!directMatch && uuidMs > 0) {
-        const ds =
-          nonEmpty(innerVid, "created_at") ??
-          nonEmpty(item, "created_at") ??
-          nonEmpty(item, "start_time") ??
-          "";
-        const dt = parseKickUtc(ds);
-        if (dt && Math.abs(dt.timestampMs - uuidMs) < 30_000) timeMatch = true;
-      }
-      if (directMatch || timeMatch) {
-        if (!nonEmpty(item, "source")) {
-          const innerUuid = nonEmpty(innerVid, "uuid");
-          if (innerUuid) {
-            try {
-              const innerRes = await getKickJson(
-                `https://kick.com/api/v1/video/${encodeURIComponent(innerUuid)}`,
-                logs
-              );
-              if (innerRes.data && typeof innerRes.data === "object" && !Array.isArray(innerRes.data)) {
-                vodViaProxy = vodViaProxy || innerRes.viaProxy;
-                vodObj = innerRes.data as Record<string, unknown>;
-              }
-            } catch {
-              // ignore
-            }
-          }
-        }
-        v2Matched = item;
-        break;
-      }
-    }
   }
 
-  const vod = vodObj ?? v2Matched;
+  const vod = vodObj ?? v2Matched ?? v1ChannelMatched;
   if (!vod) {
     throw new Error(apiErr ?? "VOD not found in Kick database");
   }
 
-  const ls = (vod.livestream as Record<string, unknown>) ?? v2Matched;
+  const ls = (vod.livestream as Record<string, unknown>) ?? v2Matched ?? v1ChannelMatched;
   const channelSlug =
     nonEmpty((ls?.channel as Record<string, unknown>) ?? null, "slug") ??
     nonEmpty((vod.channel as Record<string, unknown>) ?? null, "slug") ??
@@ -694,24 +812,39 @@ async function extractKickStream(rawUrl: string): Promise<{ meta: ExtractedMeta;
     nonEmpty(vod, "title") ??
     nonEmpty(v2Matched, "session_title") ??
     nonEmpty(v2Matched, "title") ??
+    nonEmpty(v1ChannelMatched, "session_title") ??
+    nonEmpty(v1ChannelMatched, "title") ??
     `${channelSlug} - ${uuid}`;
 
-  const durRaw = Number(ls?.duration ?? vod.duration ?? 0);
+  const durRaw = Number(ls?.duration ?? vod.duration ?? v2Matched?.duration ?? 0);
   const totalSecs = durRaw > 100_000 ? Math.floor(durRaw / 1000) : Math.floor(durRaw);
   const baseDurSecs = totalSecs > 0 ? totalSecs : null;
-  const thumbnailUrl = extractThumb(ls) ?? extractThumb(vod) ?? extractThumb(v2Matched);
+  const allThumbUrls = collectThumbUrls(ls, vod, v2Matched, v1ChannelMatched);
+  const thumbnailUrl = allThumbUrls[0] ?? null;
   const publishedAt =
     [
       nonEmpty(ls, "start_time"),
       nonEmpty(ls, "created_at"),
       nonEmpty(vod, "start_time"),
       nonEmpty(vod, "created_at"),
+      nonEmpty(v2Matched, "start_time"),
+      nonEmpty(v2Matched, "created_at"),
+      nonEmpty(v1ChannelMatched, "start_time"),
+      nonEmpty(v1ChannelMatched, "created_at"),
     ]
       .filter((x): x is string => Boolean(x))
       .map(formatKickDate)
       .find((x): x is string => Boolean(x)) ?? null;
-  const category = extractCategory(ls) ?? extractCategory(vod) ?? extractCategory(v2Matched);
-  const views = extractViews(vod) ?? extractViews(ls) ?? extractViews(v2Matched);
+  const category =
+    extractCategory(ls) ??
+    extractCategory(vod) ??
+    extractCategory(v2Matched) ??
+    extractCategory(v1ChannelMatched);
+  const views =
+    extractViews(vod) ??
+    extractViews(ls) ??
+    extractViews(v2Matched) ??
+    extractViews(v1ChannelMatched);
 
   const buildResult = async (m3u8Url: string, sourceType: string) => {
     const probe = await probeHlsMetadata(m3u8Url);
@@ -736,7 +869,7 @@ async function extractKickStream(rawUrl: string): Promise<{ meta: ExtractedMeta;
     };
   };
 
-  const directSource = nonEmpty(vod, "source") ?? nonEmpty(v2Matched, "source");
+  const directSource = extractDirectSource(vod, ls, v2Matched, v1ChannelMatched);
   if (directSource) {
     if (!vodViaProxy || isTrustedKickStreamUrl(directSource)) {
       logs.push("[extractor] Resolved direct HLS master URL from Kick API");
@@ -745,16 +878,23 @@ async function extractKickStream(rawUrl: string): Promise<{ meta: ExtractedMeta;
     logs.push("[extractor] Refused untrusted stream URL from fallback proxy; trying IVS reconstruction...");
   }
 
-  // Subscriber-only / hidden VOD AWS IVS reconstruction
-  const marker = "video_thumbnails/";
-  const thumbIdx = (thumbnailUrl ?? "").indexOf(marker);
-  if (thumbIdx < 0) {
-    throw new Error("Thumbnail session/segment extraction failed for subscriber-only VOD");
+  const innerVideo = (vod.video ?? v2Matched?.video) as Record<string, unknown> | undefined;
+  if (vod.is_pruned === true || innerVideo?.is_pruned === true) {
+    throw new Error("This Kick VOD has been pruned or removed by Kick");
   }
-  const [session, segment] = (thumbnailUrl ?? "").slice(thumbIdx + marker.length).split("/");
-  if (!session || !segment) {
-    throw new Error("Incomplete thumbnail path for AWS IVS reconstruction");
+
+  // Reconstruct AWS IVS path from thumbnail & UTC timestamp when API omits source
+  let thumbIds: [string, string] | null = null;
+  for (const candidate of allThumbUrls) {
+    thumbIds = extractThumbIds(candidate);
+    if (thumbIds) break;
   }
+  if (!thumbIds) {
+    throw new Error(
+      "Kick API returned no stream source URL and thumbnail has no video_thumbnails ID (VOD may be processing, private/restricted, or use a custom thumbnail)"
+    );
+  }
+  const [session, segment] = thumbIds;
 
   const candidatePaths = new Set<string>();
   for (const rawTs of [
@@ -762,6 +902,10 @@ async function extractKickStream(rawUrl: string): Promise<{ meta: ExtractedMeta;
     nonEmpty(ls, "created_at"),
     nonEmpty(vod, "start_time"),
     nonEmpty(vod, "created_at"),
+    nonEmpty(v2Matched, "start_time"),
+    nonEmpty(v2Matched, "created_at"),
+    nonEmpty(v1ChannelMatched, "start_time"),
+    nonEmpty(v1ChannelMatched, "created_at"),
   ]) {
     if (!rawTs) continue;
     const dt = parseKickUtc(rawTs);

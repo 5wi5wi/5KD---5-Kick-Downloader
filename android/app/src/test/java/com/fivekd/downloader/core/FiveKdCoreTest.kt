@@ -1,5 +1,6 @@
 package com.fivekd.downloader.core
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -80,6 +81,37 @@ class FiveKdCoreTest {
         assertTrue(KickExtractor.isTrustedKickStreamUrl("https://abc.live-video.net/master.m3u8"))
         assertFalse(KickExtractor.isTrustedKickStreamUrl("http://stream.kick.com/master.m3u8"))
         assertFalse(KickExtractor.isTrustedKickStreamUrl("https://evil.com/kick.com/master.m3u8"))
+    }
+
+    @Test
+    fun kickExtractor_collectsNestedThumbnailsSourcesAndThumbIds() {
+        val vod = JSONObject(
+            """
+            {
+              "thumbnail": {
+                "src": "https://files.kick.com/images/custom-banner.jpg",
+                "responsive": "https://images.kick.com/video_thumbnails/DsuAwCgUc9Bh/3aT94dU19iXQ/1080.webp 1920w, https://images.kick.com/video_thumbnails/DsuAwCgUc9Bh/3aT94dU19iXQ/720.webp 1280w"
+              },
+              "livestream": {
+                "source": "https://stream.kick.com/ivs/v1/196233775518/DsuAwCgUc9Bh/2026/12/3/1/27/3aT94dU19iXQ/media/hls/master.m3u8"
+              }
+            }
+            """.trimIndent()
+        )
+        val thumbs = KickExtractor.collectThumbnailUrls(vod)
+        assertTrue(thumbs.any { it.contains("video_thumbnails/DsuAwCgUc9Bh/3aT94dU19iXQ") })
+        assertEquals(
+            "DsuAwCgUc9Bh" to "3aT94dU19iXQ",
+            thumbs.firstNotNullOfOrNull(KickExtractor::extractThumbIds),
+        )
+        assertEquals(
+            "DsuAwCgUc9Bh" to "3aT94dU19iXQ",
+            KickExtractor.extractThumbIds("https://images.kick.com/video_thumbnails%2FDsuAwCgUc9Bh%2F3aT94dU19iXQ?v=2"),
+        )
+        assertEquals(
+            "https://stream.kick.com/ivs/v1/196233775518/DsuAwCgUc9Bh/2026/12/3/1/27/3aT94dU19iXQ/media/hls/master.m3u8",
+            KickExtractor.extractDirectSourceUrl(vod),
+        )
     }
 
     @Test

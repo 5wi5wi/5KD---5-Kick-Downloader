@@ -248,7 +248,9 @@ class FiveKdViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(previewState = VodPreviewState.Loading(trimmed)) }
 
         previewFetchJob = viewModelScope.launch(Dispatchers.IO) {
-            val result = KickExtractor.extractKickVod(trimmed) { msg -> pushLog(msg) }
+            val result = KickExtractor.extractKickVod(trimmed) { msg ->
+                if (reqId == previewRequestSeq) pushLog(msg)
+            }
             if (reqId != previewRequestSeq) return@launch
             result.fold(
                 onSuccess = { baseMeta ->

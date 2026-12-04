@@ -264,8 +264,8 @@ object KickExtractor {
         return try {
             val req = Request.Builder()
                 .url(url)
-                .header("Accept", "application/json")
-                .header("Origin", "https://kick.com")
+                .header("Accept", "application/json, text/plain, */*")
+                .header("Accept-Language", "en-US,en;q=0.9")
                 .header("Referer", "https://kick.com/")
                 .build()
             sharedHttpClient.newCall(req).execute().use { resp ->
@@ -364,7 +364,9 @@ object KickExtractor {
 
     private fun nonEmpty(obj: JSONObject?, key: String): String? {
         if (obj == null || !obj.has(key) || obj.isNull(key)) return null
-        val s = obj.optString(key, "").trim()
+        val raw = obj.opt(key)
+        if (raw !is String) return null
+        val s = raw.trim()
         return s.ifEmpty { null }
     }
 
@@ -393,14 +395,68 @@ object KickExtractor {
         return nonEmpty(obj, "category")
     }
 
-    private fun extractThumbnailUrl(obj: JSONObject?): String? {
-        if (obj == null) return null
-        nonEmpty(obj, "thumbnail_url")?.let { return it }
-        val thumbObj = obj.optJSONObject("thumbnail")
-        if (thumbObj != null) {
-            return nonEmpty(thumbObj, "src") ?: nonEmpty(thumbObj, "url")
+    private fun extractUrlsFromSrcset(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(',')
+            .mapNotNull { entry ->
+                val url = entry.trim().substringBefore(' ').trim()
+                if (url.startsWith("http://") || url.startsWith("https://")) url else null
+            }
+    }
+
+    internal fun collectThumbnailUrls(vararg objs: JSONObject?): List<String> {
+        val out = LinkedHashSet<String>()
+        fun addIfUrl(candidate: String?) {
+            val t = candidate?.trim().orEmpty()
+            if (t.startsWith("http://") || t.startsWith("https://")) {
+                out.add(t)
+            }
         }
-        return nonEmpty(obj, "thumbnail")
+        fun visit(obj: JSONObject?, depth: Int) {
+            if (obj == null || depth > 2) return
+            addIfUrl(nonEmpty(obj, "thumbnail_url"))
+            addIfUrl(nonEmpty(obj, "thumb"))
+            addIfUrl(nonEmpty(obj, "thumb_url"))
+            val thumbObj = obj.optJSONObject("thumbnail")
+            if (thumbObj != null) {
+                addIfUrl(nonEmpty(thumbObj, "src"))
+                addIfUrl(nonEmpty(thumbObj, "url"))
+                extractUrlsFromSrcset(nonEmpty(thumbObj, "srcset")).forEach(::addIfUrl)
+                extractUrlsFromSrcset(nonEmpty(thumbObj, "responsive")).forEach(::addIfUrl)
+            } else {
+                addIfUrl(nonEmpty(obj, "thumbnail"))
+            }
+            if (depth < 2) {
+                visit(obj.optJSONObject("livestream"), depth + 1)
+                visit(obj.optJSONObject("video"), depth + 1)
+            }
+        }
+        for (o in objs) visit(o, 0)
+        return out.toList()
+    }
+
+    private fun extractThumbnailUrl(obj: JSONObject?): String? =
+        collectThumbnailUrls(obj).firstOrNull()
+
+    internal fun extractDirectSourceUrl(vararg objs: JSONObject?): String? {
+        fun findIn(obj: JSONObject?, depth: Int): String? {
+            if (obj == null || depth > 2) return null
+            for (key in listOf("source", "playback_url", "stream_url", "m3u8_url")) {
+                val value = nonEmpty(obj, key)
+                if (value != null && (value.startsWith("https://") || value.startsWith("http://"))) {
+                    return value
+                }
+            }
+            if (depth < 2) {
+                findIn(obj.optJSONObject("video"), depth + 1)?.let { return it }
+                findIn(obj.optJSONObject("livestream"), depth + 1)?.let { return it }
+            }
+            return null
+        }
+        for (o in objs) {
+            findIn(o, 0)?.let { return it }
+        }
+        return null
     }
 
     private fun extractViews(obj: JSONObject?): Long? {
@@ -418,14 +474,64 @@ object KickExtractor {
         return null
     }
 
-    private fun extractThumbIds(thumb: String): Pair<String, String>? {
+    internal fun extractThumbIds(thumb: String): Pair<String, String>? {
+        val normalized = thumb
+            .replace("\\/", "/")
+            .replace("%2F", "/", ignoreCase = true)
         val marker = "video_thumbnails/"
-        val idx = thumb.indexOf(marker)
+        val idx = normalized.indexOf(marker)
         if (idx < 0) return null
-        val parts = thumb.substring(idx + marker.length).split('/')
-        val session = parts.getOrNull(0)?.takeIf { it.isNotEmpty() } ?: return null
-        val segment = parts.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
+        val rest = normalized.substring(idx + marker.length)
+            .substringBefore('?')
+            .substringBefore('#')
+            .substringBefore(' ')
+            .substringBefore(',')
+            .substringBefore('"')
+        val parts = rest.split('/')
+        val session = parts.getOrNull(0)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val segment = parts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return session to segment
+    }
+
+    private fun extractVideoArray(payload: Any?): JSONArray {
+        return when (payload) {
+            is JSONArray -> payload
+            is JSONObject -> payload.optJSONArray("data")
+                ?: payload.optJSONArray("videos")
+                ?: payload.optJSONArray("previous_livestreams")
+                ?: JSONArray()
+            else -> JSONArray()
+        }
+    }
+
+    private fun findMatchingVideoItem(videoItems: JSONArray, uuid: String): JSONObject? {
+        val uuidTimeMs = uuidPrefixTimestampMs(uuid)
+        var timeFallback: JSONObject? = null
+        for (i in 0 until videoItems.length()) {
+            val v = videoItems.optJSONObject(i) ?: continue
+            val innerVid = v.optJSONObject("video")
+            val idMatch = nonEmpty(v, "vod_id").equals(uuid, ignoreCase = true) ||
+                nonEmpty(v, "uuid").equals(uuid, ignoreCase = true) ||
+                nonEmpty(innerVid, "uuid").equals(uuid, ignoreCase = true) ||
+                nonEmpty(innerVid, "vod_id").equals(uuid, ignoreCase = true)
+            if (idMatch) return v
+
+            if (timeFallback == null && uuidTimeMs > 0L) {
+                val dateCandidates = listOfNotNull(
+                    nonEmpty(innerVid, "created_at"),
+                    nonEmpty(v, "created_at"),
+                    nonEmpty(v, "start_time"),
+                )
+                for (dateStr in dateCandidates) {
+                    val dt = parseKickUtc(dateStr)
+                    if (dt != null && abs(dt.timestampMs - uuidTimeMs) < 30_000L) {
+                        timeFallback = v
+                        break
+                    }
+                }
+            }
+        }
+        return timeFallback
     }
 
     private fun extractKickClip(
@@ -522,72 +628,74 @@ object KickExtractor {
         }
 
         var v2MatchedObj: JSONObject? = null
+        var v1ChannelMatchedObj: JSONObject? = null
         var apiErr: String? = null
 
-        if (vodObj == null && user.isNotEmpty()) {
+        val needChannelLookup = user.isNotEmpty() && (
+            vodObj == null ||
+                (extractDirectSourceUrl(vodObj) == null &&
+                    collectThumbnailUrls(vodObj).none { extractThumbIds(it) != null })
+            )
+
+        if (needChannelLookup) {
             onLog("[extractor] Querying v2 channel videos for '$user' (UUIDv7 lookup)...")
-            var videoItems = JSONArray()
             val v2Url = "https://kick.com/api/v2/channels/$user/videos"
             val v2Res = getKickJson(v2Url, onLog)
             if (v2Res.isSuccess) {
                 val (payload, usedProxy) = v2Res.getOrThrow()
                 vodViaProxy = vodViaProxy || usedProxy
-                if (payload is JSONArray) videoItems = payload
+                v2MatchedObj = findMatchingVideoItem(extractVideoArray(payload), uuid)
             } else {
                 apiErr = v2Res.exceptionOrNull()?.message
-                onLog("[extractor] v2 lookup failed, trying v1 channel endpoint for '$user'...")
-                val v1ChUrl = "https://kick.com/api/v1/channels/$user"
-                getKickJson(v1ChUrl, onLog).onSuccess { (payload, usedProxy) ->
-                    vodViaProxy = vodViaProxy || usedProxy
-                    if (payload is JSONObject) {
-                        payload.optJSONArray("previous_livestreams")?.let { videoItems = it }
+            }
+
+            fun resolveInnerV1(matched: JSONObject?) {
+                if (matched == null || extractDirectSourceUrl(vodObj, matched) != null) return
+                val innerVid = matched.optJSONObject("video")
+                val candidateIds = LinkedHashSet<String>().apply {
+                    nonEmpty(innerVid, "uuid")?.let(::add)
+                    nonEmpty(matched, "vod_id")?.let(::add)
+                    nonEmpty(matched, "uuid")?.let(::add)
+                }
+                candidateIds.remove(uuid)
+                for (innerUuid in candidateIds) {
+                    onLog("[extractor] Resolving inner VOD metadata via v1/video/$innerUuid...")
+                    val innerRes = getKickJson("https://kick.com/api/v1/video/$innerUuid", onLog)
+                    if (innerRes.isSuccess) {
+                        val (v1Res, usedProxy) = innerRes.getOrThrow()
+                        if (v1Res is JSONObject) {
+                            vodViaProxy = vodViaProxy || usedProxy
+                            vodObj = v1Res
+                            break
+                        }
                     }
                 }
             }
 
-            if (videoItems.length() > 0) {
-                val uuidTimeMs = uuidPrefixTimestampMs(uuid)
-                for (i in 0 until videoItems.length()) {
-                    val v = videoItems.optJSONObject(i) ?: continue
-                    val innerVid = v.optJSONObject("video")
-                    val vodIdMatch = nonEmpty(v, "vod_id") == uuid
-                    val videoUuidMatch = nonEmpty(innerVid, "uuid") == uuid
-                    val timeMatch = if (uuidTimeMs > 0L) {
-                        val dateStr = nonEmpty(innerVid, "created_at")
-                            ?: nonEmpty(v, "created_at")
-                            ?: nonEmpty(v, "start_time")
-                            ?: ""
-                        val dt = parseKickUtc(dateStr)
-                        dt != null && abs(dt.timestampMs - uuidTimeMs) < 30_000L
-                    } else {
-                        false
-                    }
+            resolveInnerV1(v2MatchedObj)
 
-                    if (vodIdMatch || videoUuidMatch || timeMatch) {
-                        val hasSource = nonEmpty(v, "source") != null
-                        if (!hasSource) {
-                            val innerUuid = nonEmpty(innerVid, "uuid")
-                            if (innerUuid != null) {
-                                getKickJson("https://kick.com/api/v1/video/$innerUuid", null)
-                                    .onSuccess { (v1Res, usedProxy) ->
-                                        if (v1Res is JSONObject) {
-                                            vodViaProxy = vodViaProxy || usedProxy
-                                            vodObj = v1Res
-                                        }
-                                    }
-                            }
-                        }
-                        v2MatchedObj = v
-                        break
+            val needChannelFallback = (vodObj == null && v2MatchedObj == null) ||
+                (extractDirectSourceUrl(vodObj, v2MatchedObj) == null &&
+                    collectThumbnailUrls(vodObj, v2MatchedObj).none { extractThumbIds(it) != null })
+
+            if (needChannelFallback) {
+                onLog("[extractor] Checking v1 channel previous livestreams for '$user'...")
+                val v1ChUrl = "https://kick.com/api/v1/channels/$user"
+                getKickJson(v1ChUrl, onLog).onSuccess { (payload, usedProxy) ->
+                    vodViaProxy = vodViaProxy || usedProxy
+                    if (payload is JSONObject) {
+                        val prev = payload.optJSONArray("previous_livestreams") ?: JSONArray()
+                        v1ChannelMatchedObj = findMatchingVideoItem(prev, uuid)
+                        resolveInnerV1(v1ChannelMatchedObj)
                     }
                 }
             }
         }
 
-        val vod = vodObj ?: v2MatchedObj
+        val vod = vodObj ?: v2MatchedObj ?: v1ChannelMatchedObj
             ?: return Result.failure(IllegalStateException(apiErr ?: "VOD not found in Kick database"))
 
-        val ls = vod.optJSONObject("livestream") ?: v2MatchedObj
+        val ls = vod.optJSONObject("livestream") ?: v2MatchedObj ?: v1ChannelMatchedObj
         val channelSlug = nonEmpty(ls?.optJSONObject("channel"), "slug")
             ?: nonEmpty(vod.optJSONObject("channel"), "slug")
             ?: user.ifEmpty { "kick_vod" }
@@ -598,19 +706,22 @@ object KickExtractor {
             ?: nonEmpty(vod, "title")
             ?: nonEmpty(v2MatchedObj, "session_title")
             ?: nonEmpty(v2MatchedObj, "title")
+            ?: nonEmpty(v1ChannelMatchedObj, "session_title")
+            ?: nonEmpty(v1ChannelMatchedObj, "title")
             ?: nonEmpty(vod.optJSONObject("video"), "session_title")
             ?: nonEmpty(vod.optJSONObject("video"), "title")
             ?: "$channelSlug - $uuid"
 
         val durationRaw = ls?.optLong("duration", 0L)?.takeIf { it > 0L }
-            ?: vod.optLong("duration", 0L)
+            ?: vod.optLong("duration", 0L).takeIf { it > 0L }
+            ?: v2MatchedObj?.optLong("duration", 0L)
+            ?: 0L
         val totalSecs = if (durationRaw > 100_000L) durationRaw / 1000L else durationRaw
         val durationFormatted = if (totalSecs > 0L) TimeUtils.formatSecsHms(totalSecs.toDouble()) else "Full VOD"
         val durationSecsOpt = if (totalSecs > 0L) totalSecs.toDouble() else null
 
-        val thumbnailUrl = extractThumbnailUrl(ls)
-            ?: extractThumbnailUrl(vod)
-            ?: extractThumbnailUrl(v2MatchedObj)
+        val allThumbUrls = collectThumbnailUrls(ls, vod, v2MatchedObj, v1ChannelMatchedObj)
+        val thumbnailUrl = allThumbUrls.firstOrNull()
 
         val publishedAt = listOfNotNull(
             nonEmpty(ls, "start_time"),
@@ -619,17 +730,21 @@ object KickExtractor {
             nonEmpty(vod, "created_at"),
             nonEmpty(v2MatchedObj, "start_time"),
             nonEmpty(v2MatchedObj, "created_at"),
+            nonEmpty(v1ChannelMatchedObj, "start_time"),
+            nonEmpty(v1ChannelMatchedObj, "created_at"),
         ).firstNotNullOfOrNull(::formatKickDate)
 
         val category = extractCategoryName(ls)
             ?: extractCategoryName(vod)
             ?: extractCategoryName(v2MatchedObj)
+            ?: extractCategoryName(v1ChannelMatchedObj)
 
         val views = extractViews(vod)
             ?: extractViews(ls)
             ?: extractViews(v2MatchedObj)
+            ?: extractViews(v1ChannelMatchedObj)
 
-        val directSource = nonEmpty(vod, "source") ?: nonEmpty(v2MatchedObj, "source")
+        val directSource = extractDirectSourceUrl(vod, ls, v2MatchedObj, v1ChannelMatchedObj)
         if (directSource != null) {
             if (vodViaProxy && !isTrustedKickStreamUrl(directSource)) {
                 onLog("[extractor error] Refused untrusted stream URL returned by fallback proxy.")
@@ -652,9 +767,23 @@ object KickExtractor {
             }
         }
 
-        // Reconstruct subscriber-only / hidden AWS IVS stream path from thumbnail & UTC timestamp
-        val (session, segment) = extractThumbIds(thumbnailUrl.orEmpty())
-            ?: return Result.failure(IllegalStateException("Thumbnail session/segment extraction failed"))
+        val innerVideo = vod.optJSONObject("video") ?: v2MatchedObj?.optJSONObject("video")
+        if (vod.optBoolean("is_pruned", false) || innerVideo?.optBoolean("is_pruned", false) == true) {
+            return Result.failure(IllegalStateException("This Kick VOD has been pruned or removed by Kick"))
+        }
+
+        // Reconstruct AWS IVS stream path from thumbnail & UTC timestamp when API omits source
+        val thumbIds = allThumbUrls.firstNotNullOfOrNull(::extractThumbIds)
+        if (thumbIds == null) {
+            val diagThumb = thumbnailUrl?.take(120) ?: "none"
+            onLog("[extractor] No direct 'source' URL in Kick API; thumbnail='$diagThumb' has no video_thumbnails ID.")
+            return Result.failure(
+                IllegalStateException(
+                    "Kick API returned no stream source URL and thumbnail has no video_thumbnails ID (VOD may be processing, private/restricted, or use a custom thumbnail)"
+                )
+            )
+        }
+        val (session, segment) = thumbIds
 
         val candidatePaths = LinkedHashSet<String>()
         for (rawTs in listOfNotNull(
@@ -662,6 +791,10 @@ object KickExtractor {
             nonEmpty(ls, "created_at"),
             nonEmpty(vod, "start_time"),
             nonEmpty(vod, "created_at"),
+            nonEmpty(v2MatchedObj, "start_time"),
+            nonEmpty(v2MatchedObj, "created_at"),
+            nonEmpty(v1ChannelMatchedObj, "start_time"),
+            nonEmpty(v1ChannelMatchedObj, "created_at"),
         )) {
             val dt = parseKickUtc(rawTs) ?: continue
             candidatePaths.add("ivs/v1/$AWS_ID/$session/${dt.ivsTimePath()}/$segment/media/hls/master.m3u8")
