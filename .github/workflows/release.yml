@@ -31,7 +31,6 @@ jobs:
       matrix:
         include:
           - platform_name: Windows x86_64 Installer
-            platform_type: rust
             os: windows-latest
             target: x86_64-pc-windows-msvc
             bin_name: 5KD.exe
@@ -40,7 +39,6 @@ jobs:
             installer_asset: 5KD-windows-x86_64-setup.exe
 
           - platform_name: Windows ARM64 Installer
-            platform_type: rust
             os: windows-latest
             target: aarch64-pc-windows-msvc
             bin_name: 5KD.exe
@@ -49,7 +47,6 @@ jobs:
             installer_asset: 5KD-windows-arm64-setup.exe
 
           - platform_name: Linux x86_64
-            platform_type: rust
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bin_name: 5KD
@@ -58,7 +55,6 @@ jobs:
             installer_asset: 5KD-linux-x86_64.tar.gz
 
           - platform_name: macOS Apple Silicon (ARM64)
-            platform_type: rust
             os: macos-15-intel
             target: aarch64-apple-darwin
             bin_name: 5KD
@@ -67,19 +63,12 @@ jobs:
             installer_asset: 5KD-macos-arm64.tar.gz
 
           - platform_name: macOS Intel (x86_64)
-            platform_type: rust
             os: macos-15-intel
             target: x86_64-apple-darwin
             bin_name: 5KD
             asset_name: 5KD-macos-x86_64
             archive_name: 5KD-macos-x86_64.tar.gz
             installer_asset: 5KD-macos-x86_64.tar.gz
-
-          - platform_name: Android Universal APK
-            platform_type: android
-            os: ubuntu-latest
-            target: android-universal
-            installer_asset: 5KD-android-universal.apk
 
     steps:
       - name: Checkout repository
@@ -101,9 +90,8 @@ jobs:
           echo "FIVEKD_GITHUB_REPO=${{ github.repository }}" >> "$GITHUB_ENV"
           echo "FIVEKD_INSTALLER_ASSET=${{ matrix.installer_asset }}" >> "$GITHUB_ENV"
 
-      # --- Desktop (Rust) build steps ---
       - name: Install Linux system dependencies
-        if: matrix.platform_type == 'rust' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -117,23 +105,20 @@ jobs:
             pkg-config
 
       - name: Install Rust toolchain
-        if: matrix.platform_type == 'rust'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo registry and target
-        if: matrix.platform_type == 'rust'
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
 
       - name: Build release binary
-        if: matrix.platform_type == 'rust'
         run: cargo build --release --locked --target ${{ matrix.target }} || cargo build --release --target ${{ matrix.target }}
 
       - name: Compile Windows Setup Wizard Installer (Inno Setup)
-        if: matrix.platform_type == 'rust' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -153,7 +138,7 @@ jobs:
           }
 
       - name: Package Unix release archive (Linux & macOS)
-        if: matrix.platform_type == 'rust' && runner.os != 'Windows'
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p staging dist
@@ -161,114 +146,6 @@ jobs:
           chmod +x "$SRC"
           cp "$SRC" "staging/${{ matrix.asset_name }}"
           tar -czf "dist/${{ matrix.archive_name }}" -C staging "${{ matrix.asset_name }}"
-
-      # --- Android (.apk) build steps ---
-      - name: Verify Android project directory
-        if: matrix.platform_type == 'android'
-        shell: bash
-        run: |
-          if [ ! -f "android/settings.gradle.kts" ]; then
-            echo "::error::android/settings.gradle.kts not found on this branch. Commit and push the android/ folder to GitHub."
-            exit 1
-          fi
-
-      - name: Set up JDK 17
-        if: matrix.platform_type == 'android'
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Install Android SDK Platform 35 & Build Tools
-        if: matrix.platform_type == 'android'
-        shell: bash
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "::error::Android sdkmanager not found under $SDK_ROOT"
-            exit 1
-          fi
-          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Set up Gradle
-        if: matrix.platform_type == 'android'
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.10.2'
-
-      - name: Configure APK Release Signing Keystore
-        if: matrix.platform_type == 'android'
-        shell: bash
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS_SECRET: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS_SECRET: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          KEYSTORE_FILE="${RUNNER_TEMP}/fivekd-release.jks"
-          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS_SECRET" ]; then
-            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
-            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
-            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS_SECRET" >> "$GITHUB_ENV"
-            echo "ANDROID_KEY_PASSWORD=${KEY_PASS_SECRET:-$KEYSTORE_PASS}" >> "$GITHUB_ENV"
-          else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not configured. Using a temporary CI keystore, which prevents in-place Android upgrades over previous releases (users must uninstall first)."
-            {
-              echo "### Android APK Signing Notice"
-              echo "This build used a temporary CI keystore because \`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, and \`ANDROID_KEY_ALIAS\` repository secrets are not set."
-              echo "Android will block in-place upgrades over older releases until you add a persistent release keystore to **Settings -> Secrets and variables -> Actions**."
-            } >> "$GITHUB_STEP_SUMMARY"
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE_FILE" \
-              -storetype PKCS12 \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -alias fivekd \
-              -storepass fivekd-ci-release \
-              -keypass fivekd-ci-release \
-              -dname "CN=5KD Android, OU=5wi, O=5KD, L=Internet, ST=NA, C=US"
-            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
-            echo "ANDROID_KEYSTORE_PASSWORD=fivekd-ci-release" >> "$GITHUB_ENV"
-            echo "ANDROID_KEY_ALIAS=fivekd" >> "$GITHUB_ENV"
-            echo "ANDROID_KEY_PASSWORD=fivekd-ci-release" >> "$GITHUB_ENV"
-          fi
-
-      - name: Run Android Unit Tests
-        if: matrix.platform_type == 'android'
-        working-directory: android
-        run: gradle testDebugUnitTest --no-daemon
-
-      - name: Compile Release APK (.apk)
-        if: matrix.platform_type == 'android'
-        working-directory: android
-        run: gradle assembleRelease --no-daemon
-
-      - name: Package & Verify Signed Release APK
-        if: matrix.platform_type == 'android'
-        shell: bash
-        run: |
-          mkdir -p dist
-          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
-          if [ ! -f "$APK_SRC" ]; then
-            APK_SRC="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
-          fi
-          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
-            echo "Error: Release APK was not generated"
-            exit 1
-          fi
-          cp "$APK_SRC" "dist/5KD-android-universal.apk"
-          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
-          if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs "dist/5KD-android-universal.apk"
-          fi
-          ls -lh "dist/5KD-android-universal.apk"
 
       - name: Upload platform artifacts
         uses: actions/upload-artifact@v6
@@ -343,11 +220,8 @@ jobs:
             | **Linux** | x86_64 (64-bit) | `5KD-linux-x86_64.tar.gz` |
             | **macOS** | Apple Silicon (M1–M4) | `5KD-macos-arm64.tar.gz` |
             | **macOS** | Intel (x86_64) | `5KD-macos-x86_64.tar.gz` |
-            | **Android** | Universal (Android 8.0+) | `5KD-android-universal.apk` |
 
             ## What's Changed
-            - feat/android-app: add native Kotlin + Jetpack Compose Material 3 Android app with integrated Kick VOD/Clip extractor, 8-thread HLS downloader, native MP4/M4A/MKV/TS remuxing, Trim slider, Share Sheet receiver, Foreground Service, and SHA-256 verified APK updater
-            - ci/apk-compiler: add automated Android Release APK compiler and signing pipeline to GitHub Actions releasing `5KD-android-universal.apk`
             - feat/ui-console-layout: consolidate Downloads tab controls (URL input, time-slicing, quality/format, output folder) into one cohesive Broadcast Console card
             - feat/ui-polish-a11y: upgrade Active Queue & Recent Downloads empty states, amplify active Download CTA, unify corner-radius tokens, and add AccessKit labels to custom widgets
           files: |

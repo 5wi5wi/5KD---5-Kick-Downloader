@@ -11,12 +11,6 @@ graphify-out/
 
 # Build artifacts
 /target
-android/.gradle/
-android/build/
-android/app/build/
-android/local.properties
-*.jks
-*.keystore
 
 # Local agent/skill tooling (kept out of the repo)
 .agents/
