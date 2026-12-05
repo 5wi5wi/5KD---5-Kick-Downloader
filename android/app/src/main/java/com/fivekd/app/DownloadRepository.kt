@@ -111,7 +111,7 @@ object DownloadRepository {
         if (!initialized) {
             initialized = true
             val ver = try {
-                RustBridge.getAppVersion()
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
             } catch (_: Throwable) {
                 "1.0.0"
             }

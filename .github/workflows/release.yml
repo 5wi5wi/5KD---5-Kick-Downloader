@@ -247,7 +247,7 @@ jobs:
       - name: Compile Release APK (.apk)
         if: matrix.platform_type == 'android'
         working-directory: android
-        run: gradle assembleRelease --no-daemon
+        run: gradle assembleRelease --no-daemon -PappVersion="${FIVEKD_RELEASE_TAG%v}"
 
       - name: Package & Verify Signed Release APK
         if: matrix.platform_type == 'android'

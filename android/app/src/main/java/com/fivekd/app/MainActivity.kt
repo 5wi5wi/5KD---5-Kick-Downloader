@@ -108,7 +108,7 @@ fun FiveKdRootScreen(
 
     val appVersion = remember {
         try {
-            RustBridge.getAppVersion().ifBlank { "1.0.0" }
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
         } catch (_: Throwable) {
             "1.0.0"
         }
