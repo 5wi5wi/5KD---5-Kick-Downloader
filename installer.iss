@@ -57,10 +57,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#MySourceExe}"; DestDir: "{app}"; DestName: "5KD.exe"; Flags: ignoreversion
+Source: "{#MyIconFile}"; DestDir: "{app}"; DestName: "5KD.ico"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\5KD.exe"
-Name: "{autodesktop}\{#MyAppShortName}"; Filename: "{app}\5KD.exe"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\5KD.exe"; IconFilename: "{app}\5KD.ico"; IconIndex: 0
+Name: "{autodesktop}\{#MyAppShortName}"; Filename: "{app}\5KD.exe"; IconFilename: "{app}\5KD.ico"; IconIndex: 0; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\5KD.exe"; Description: "{cm:LaunchProgram,{#StringChange(MyAppShortName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
