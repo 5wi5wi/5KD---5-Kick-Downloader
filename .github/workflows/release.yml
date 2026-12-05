@@ -351,6 +351,13 @@ jobs:
             - feat/ui-polish-a11y: upgrade Active Queue & Recent Downloads empty states, amplify active Download CTA, unify corner-radius tokens, and add AccessKit labels to custom widgets
             - feat/downloads: add native Matroska (.mkv) save option and Retry action for failed downloads
             - perf/rust-refactors: resolve clippy warnings across extraction, probing, updater, process, and build scripts
+            - feat/deps-bootstrap: add zero-install managed `yt-dlp`, `ffmpeg`, and `ffprobe` bootstrap with app-local binaries, download progress, version verification, system PATH fallback, and retry UI
+            - feat/preview-cache: add smart paste preview caching with 10-minute expiry, dependency-aware retry, and cached thumbnail/metadata reuse
+            - feat/batch-queue: add multi-URL batch tray with per-item queuing, pause/resume/cancel, Start All, Cancel Queue, duplicate protection, and a 500-item cap
+            - feat/session-resume: persist active queue and history across restarts, auto-resume interrupted downloads, reuse resolved output paths, reconcile partial `.part` progress, and clean partial files on cancel
+            - feat/channel-archive: add client-side channel auto-archive with follow/unfollow, first-poll seeding, per-channel seen-ID deduplication, configurable 2–30 minute polling, and automatic queueing of new VODs and clips
+            - fix/deps-unix: mark managed binaries executable before verification so Linux and macOS installs succeed
+            - fix/queue-reenqueue: count only successfully queued items and allow re-downloading completed VODs or clips at a different quality
           files: |
             release-assets/*
           draft: false
