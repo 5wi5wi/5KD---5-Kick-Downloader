@@ -1,12 +1,16 @@
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+#[cfg(not(target_os = "android"))]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::path::Path;
 use std::process::{Command, Stdio};
+#[cfg(not(target_os = "android"))]
 use std::sync::mpsc::Sender;
+#[cfg(not(target_os = "android"))]
 use std::thread;
 
+#[cfg(not(target_os = "android"))]
 use crate::model::{UiNotifier, WorkerEvent};
 
 #[cfg(target_os = "windows")]
@@ -14,6 +18,7 @@ pub const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// Spawns a background worker thread wrapped in `catch_unwind` so a panic in network/decode/external
 /// process code logs cleanly to the terminal instead of crashing the GUI.
+#[cfg(not(target_os = "android"))]
 pub fn spawn_worker<F>(label: &'static str, tx: Sender<WorkerEvent>, notifier: UiNotifier, f: F)
 where
     F: FnOnce() + Send + 'static,
@@ -272,6 +277,7 @@ pub fn kill_process_by_pid(pid: u32) {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn read_clipboard_text() -> Option<String> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
     let text = clipboard.get_text().ok()?;
@@ -283,6 +289,7 @@ pub fn read_clipboard_text() -> Option<String> {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn open_output_folder(folder: &str, saved_file: Option<&str>) {
     #[cfg(target_os = "windows")]
     {

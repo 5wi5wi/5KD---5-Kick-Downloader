@@ -1,6 +1,8 @@
+#[cfg(not(target_os = "android"))]
 use eframe::egui::{self, Color32};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "android"))]
 use std::time::{Duration, Instant};
 
 pub const APP_VERSION: &str = env!("FIVEKD_APP_VERSION");
@@ -12,17 +14,29 @@ pub const MAX_TERMINAL_LOGS: usize = 1500;
 pub const MAX_COMPLETED_DOWNLOADS: usize = 200;
 
 // Refined pure-black palette with 60-30-10 discipline
+#[cfg(not(target_os = "android"))]
 pub const BG_CANVAS: Color32 = Color32::BLACK; // #000000
+#[cfg(not(target_os = "android"))]
 pub const BG_SURFACE: Color32 = Color32::from_rgb(13, 14, 16); // #0D0E10
+#[cfg(not(target_os = "android"))]
 pub const BG_ELEVATED: Color32 = Color32::from_rgb(21, 23, 26); // #15171A
+#[cfg(not(target_os = "android"))]
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(31, 35, 40); // #1F2328
+#[cfg(not(target_os = "android"))]
 pub const BORDER_HOVER: Color32 = Color32::from_rgb(46, 52, 60); // #2E343C
+#[cfg(not(target_os = "android"))]
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 246, 248); // #F4F6F8
+#[cfg(not(target_os = "android"))]
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(139, 148, 158); // #8B949E
+#[cfg(not(target_os = "android"))]
 pub const ACCENT_GREEN: Color32 = Color32::from_rgb(0, 231, 1); // #00E701
+#[cfg(not(target_os = "android"))]
 pub const ACCENT_TINT: Color32 = Color32::from_rgb(0, 22, 3); // Subtle active green tint
+#[cfg(not(target_os = "android"))]
 pub const ACCENT_HOVER_BG: Color32 = Color32::from_rgb(6, 26, 8);
+#[cfg(not(target_os = "android"))]
 pub const STATUS_FAILED: Color32 = Color32::from_rgb(248, 113, 113); // #F87171
+#[cfg(not(target_os = "android"))]
 pub const STATUS_CANCELED: Color32 = Color32::from_rgb(251, 191, 36); // #FBBF24
 
 // Shared corner-radius tokens
@@ -30,6 +44,7 @@ pub const RADIUS_TRACK: f32 = 4.0;
 pub const RADIUS_CONTROL: f32 = 7.0;
 pub const RADIUS_CARD: f32 = 10.0;
 
+#[cfg(not(target_os = "android"))]
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub enum Tab {
     Downloads,
@@ -71,23 +86,27 @@ pub struct ExtractedVodMeta {
     pub preview_segments: Arc<Vec<HlsSegmentEntry>>,
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub enum TrimHandle {
     Start,
     End,
 }
 
+#[cfg(not(target_os = "android"))]
 pub struct CachedSeekFrame {
     pub bucket_key: u64,
     pub texture: egui::TextureHandle,
 }
 
+#[cfg(not(target_os = "android"))]
 pub struct VodPreviewData {
     pub source_url: String,
     pub meta: ExtractedVodMeta,
     pub thumbnail: Option<egui::TextureHandle>,
 }
 
+#[cfg(not(target_os = "android"))]
 pub enum VodPreviewState {
     Idle,
     Loading {
@@ -118,6 +137,7 @@ impl DownloadStatus {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     pub fn color(self) -> Color32 {
         match self {
             DownloadStatus::Active | DownloadStatus::Completed => ACCENT_GREEN,
@@ -176,23 +196,27 @@ pub enum WorkerEvent {
     Extracted(usize, ExtractedVodMeta),
     Progress(usize, f32, String),
     Finished(usize, bool, String, Option<String>),
+    #[cfg(not(target_os = "android"))]
     VodPreviewReady {
         request_id: u64,
         source_url: String,
         meta: ExtractedVodMeta,
         thumbnail: Option<egui::ColorImage>,
     },
+    #[cfg(not(target_os = "android"))]
     VodPreviewFailed {
         request_id: u64,
         source_url: String,
         error: String,
     },
+    #[cfg(not(target_os = "android"))]
     SeekFrameReady {
         preview_request_id: u64,
         frame_request_id: u64,
         bucket_key: u64,
         image: egui::ColorImage,
     },
+    #[cfg(not(target_os = "android"))]
     SeekFrameFailed {
         preview_request_id: u64,
         frame_request_id: u64,
@@ -209,12 +233,14 @@ pub enum WorkerEvent {
 }
 
 /// Event-driven UI wakeup handle: keeps idle CPU/GPU at 0% while throttling rapid worker output.
+#[cfg(not(target_os = "android"))]
 #[derive(Clone)]
 pub struct UiNotifier {
     ctx: egui::Context,
     last_repaint: Arc<Mutex<Instant>>,
 }
 
+#[cfg(not(target_os = "android"))]
 impl UiNotifier {
     pub fn new(ctx: egui::Context) -> Self {
         let initial = Instant::now()

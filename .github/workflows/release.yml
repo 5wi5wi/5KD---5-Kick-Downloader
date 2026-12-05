@@ -346,10 +346,11 @@ jobs:
             | **Android** | Universal (Android 8.0+) | `5KD-android-universal.apk` |
 
             ## What's Changed
-            - feat/android-app: add native Kotlin + Jetpack Compose Material 3 Android app with integrated Kick VOD/Clip extractor, 8-thread HLS downloader, native MP4/M4A/MKV/TS remuxing, Trim slider, Share Sheet receiver, Foreground Service, and SHA-256 verified APK updater
-            - ci/apk-compiler: add automated Android Release APK compiler and signing pipeline to GitHub Actions releasing `5KD-android-universal.apk`
+            - feat/android-app: add native Kotlin + Jetpack Compose Material 3 Android app with integrated Kick VOD/Clip extractor, 8-thread HLS downloader, native MP4/MKV/TS remuxing, Trim slider, Share Sheet receiver, Foreground Service, and SHA-256 verified APK updater
             - feat/ui-console-layout: consolidate Downloads tab controls (URL input, time-slicing, quality/format, output folder) into one cohesive Broadcast Console card
             - feat/ui-polish-a11y: upgrade Active Queue & Recent Downloads empty states, amplify active Download CTA, unify corner-radius tokens, and add AccessKit labels to custom widgets
+            - feat/downloads: add native Matroska (.mkv) save option and Retry action for failed downloads
+            - perf/rust-refactors: resolve clippy warnings across extraction, probing, updater, process, and build scripts
           files: |
             release-assets/*
           draft: false

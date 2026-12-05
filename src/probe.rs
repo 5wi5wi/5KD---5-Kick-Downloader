@@ -1,16 +1,26 @@
+#[cfg(not(target_os = "android"))]
 use eframe::egui;
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Read};
+#[cfg(not(target_os = "android"))]
+use std::io::Cursor;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+#[cfg(not(target_os = "android"))]
 use std::process::{Command, Stdio};
+#[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+#[cfg(not(target_os = "android"))]
 use std::sync::{Arc, Mutex};
 
 use crate::config::Resolution;
+#[cfg(not(target_os = "android"))]
 use crate::extract::shared_http_client;
 use crate::hls::probe_hls_stream;
+#[cfg(not(target_os = "android"))]
 use crate::model::{ExtractedVodMeta, HlsSegmentEntry, WorkerEvent, CHROME_UA};
+#[cfg(target_os = "android")]
+use crate::model::{ExtractedVodMeta, WorkerEvent};
 #[cfg(target_os = "windows")]
 use crate::process::CREATE_NO_WINDOW;
 
@@ -188,6 +198,7 @@ pub fn parse_rational_fps(raw: &str) -> Option<f64> {
 
 /// Decodes an image buffer with strict allocation/dimension limits so oversized thumbnails
 /// cannot cause large memory spikes, and skips redundant resizing when already 320x180.
+#[cfg(not(target_os = "android"))]
 fn decode_capped_thumbnail(bytes: &[u8], max_width: u32, max_height: u32, max_alloc_bytes: u64) -> Option<egui::ColorImage> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -212,6 +223,7 @@ fn decode_capped_thumbnail(bytes: &[u8], max_width: u32, max_height: u32, max_al
     ))
 }
 
+#[cfg(not(target_os = "android"))]
 fn run_ffmpeg_single_frame(
     input_url: &str,
     seek_secs: f64,
@@ -312,6 +324,7 @@ fn run_ffmpeg_single_frame(
     decode_capped_thumbnail(&jpeg_bytes, 640, 360, 2 * 1024 * 1024)
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn fetch_seek_preview_frame(
     m3u8_url: &str,
     preview_stream_url: Option<&str>,
@@ -359,6 +372,7 @@ pub fn fetch_seek_preview_frame(
     None
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn fetch_thumbnail_color_image(url: &str) -> Option<egui::ColorImage> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
@@ -444,6 +458,7 @@ pub fn estimate_download_size_bytes(
     Some(((bandwidth_bps as f64 / 8.0) * dur).round() as u64)
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn probe_with_ffprobe(url: &str) -> StreamProbeInfo {
     let mut info = StreamProbeInfo::default();
     let mut cmd = Command::new("ffprobe");
@@ -535,6 +550,7 @@ pub fn probe_stream_for_progress(
 
     let needs_ffprobe = probe.duration_secs.is_none()
         || (!audio_only && probe.fps.is_none() && probe.total_frames.is_none());
+    #[cfg(not(target_os = "android"))]
     if needs_ffprobe {
         let fp = probe_with_ffprobe(stream_url);
         if probe.duration_secs.is_none() {
@@ -548,6 +564,8 @@ pub fn probe_stream_for_progress(
             probe.exact_frame_count = fp.exact_frame_count;
         }
     }
+    #[cfg(target_os = "android")]
+    let _ = needs_ffprobe;
 
     let start_secs = parse_hms_to_secs(start_t);
     let end_secs = parse_hms_to_secs(end_t);

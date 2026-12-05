@@ -2,6 +2,7 @@ use serde_json::Value;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
+#[cfg(not(target_os = "android"))]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
@@ -92,6 +93,7 @@ pub fn is_trusted_kick_stream_url(url: &str) -> bool {
         || host.ends_with(".amazonaws.com")
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn curl_fetch_text(url: &str) -> Option<String> {
     let mut cmd = Command::new("curl");
     cmd.args([
@@ -122,6 +124,11 @@ pub fn curl_fetch_text(url: &str) -> Option<String> {
     } else {
         Some(text)
     }
+}
+
+#[cfg(target_os = "android")]
+pub fn curl_fetch_text(url: &str) -> Option<String> {
+    crate::jni_bridge::android_http_fetch_text(url)
 }
 
 fn fetch_json_via_reqwest(
@@ -655,6 +662,15 @@ pub fn parse_kick_url(raw_url: &str) -> ParsedKickUrl<'_> {
     }
 }
 
+#[cfg(target_os = "android")]
+fn ytdlp_extract_kick_fallback(
+    _raw_url: &str,
+    _tx: &Sender<WorkerEvent>,
+) -> Option<ExtractedVodMeta> {
+    None
+}
+
+#[cfg(not(target_os = "android"))]
 fn ytdlp_extract_kick_fallback(
     raw_url: &str,
     tx: &Sender<WorkerEvent>,
@@ -939,11 +955,17 @@ pub fn extract_kick_vod(
             }
         }
 
+        let channel_id_opt = video_items
+            .first()
+            .and_then(|v| v.get("channel_id"))
+            .and_then(|c| c.as_u64());
+
         if !video_items.is_empty() {
             let uuid_time_ms = uuid_prefix_timestamp_ms(uuid);
 
             for v in video_items {
-                let vod_id_match = v.get("vod_id").and_then(|s| s.as_str()) == Some(uuid);
+                let vod_id_match = v.get("vod_id").and_then(|s| s.as_str()) == Some(uuid)
+                    || v.get("id").and_then(|s| s.as_str()) == Some(uuid);
                 let video_uuid_match = v
                     .get("video")
                     .and_then(|vid| vid.get("uuid"))
@@ -989,6 +1011,29 @@ pub fn extract_kick_vod(
                     }
                     v2_matched_obj = Some(v);
                     break;
+                }
+            }
+        }
+
+        let needs_web_meta = v2_matched_obj.is_none()
+            || v2_matched_obj
+                .as_ref()
+                .and_then(extract_thumbnail_url_from_val)
+                .map(|t| t.contains("/channels/"))
+                .unwrap_or(true);
+        if needs_web_meta {
+            if let Some(ch_id) = channel_id_opt {
+                let web_url = format!("https://web.kick.com/api/v1/channels/{}/videos", ch_id);
+                if let Ok((web_val, used_proxy)) = get_kick_json(client, &web_url, None) {
+                    vod_via_proxy |= used_proxy;
+                    if let Some(arr) = web_val.get("data").and_then(|d| d.as_array()) {
+                        if let Some(matched) = arr
+                            .iter()
+                            .find(|item| item.get("id").and_then(|s| s.as_str()) == Some(uuid))
+                        {
+                            v2_matched_obj = Some(matched.clone());
+                        }
+                    }
                 }
             }
         }
@@ -1121,8 +1166,32 @@ pub fn extract_kick_vod(
     // 3. Reconstruct AWS IVS path from thumbnail & UTC timestamp + prefixes.json
     let thumb_str = thumbnail_url.as_deref().unwrap_or("");
 
-    let (session, segment) = extract_thumb_ids(thumb_str)
-        .ok_or_else(|| "Thumbnail session/segment extraction failed".to_string())?;
+    let Some((session, segment)) = extract_thumb_ids(thumb_str) else {
+        #[cfg(target_os = "android")]
+        if let Some(m3u8_url) = crate::jni_bridge::android_extract_vod_manifest(raw_url) {
+            let _ = tx.send(WorkerEvent::Log(format!(
+                "[extractor] Resolved VOD manifest via WebView vod_session: {}",
+                m3u8_url
+            )));
+            return Ok(ExtractedVodMeta {
+                m3u8_url,
+                channel_slug,
+                session_title,
+                duration_formatted,
+                duration_secs: duration_secs_opt,
+                source_type: "WebView vod_session".to_string(),
+                thumbnail_url,
+                published_at,
+                category,
+                views,
+                is_clip: false,
+                variants: Vec::new(),
+                preview_stream_url: None,
+                preview_segments: Arc::new(Vec::new()),
+            });
+        }
+        return Err("Thumbnail session/segment extraction failed".to_string());
+    };
 
     let mut candidate_paths: Vec<String> = Vec::with_capacity(4);
     for raw_ts in [
