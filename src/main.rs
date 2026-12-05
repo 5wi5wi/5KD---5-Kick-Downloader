@@ -1,11 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod channels;
 mod config;
+mod deps;
 mod extract;
 mod hls;
 mod model;
 mod probe;
 mod process;
+mod queue;
+mod session;
 mod ui;
 mod updater;
 

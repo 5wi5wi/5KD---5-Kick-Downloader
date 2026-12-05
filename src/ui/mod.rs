@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::os::unix::process::CommandExt as UnixCommandExt;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{load_app_config, save_app_config, AppConfig, ContainerExt, Resolution};
+use crate::channels::{self, ChannelsState};
+use crate::deps::{self, BootstrapPhase, Tool};
 use crate::extract::{
     build_output_filepath, extract_kick_vod, looks_like_supported_preview_url,
 };
@@ -23,12 +25,15 @@ use crate::model::{
     CachedSeekFrame, DownloadItem, DownloadStatus, Tab, TrimHandle, UiNotifier, UpdateReleaseInfo,
     UpdateState, VodPreviewData, VodPreviewState, WorkerEvent, ACCENT_GREEN, ACCENT_HOVER_BG,
     ACCENT_TINT, APP_VERSION, BG_CANVAS, BG_ELEVATED, BG_SURFACE, BORDER_HOVER, BORDER_SUBTLE,
-    CHROME_UA, GITHUB_REPO, MAX_COMPLETED_DOWNLOADS, MAX_TERMINAL_LOGS, TEXT_MUTED, TEXT_PRIMARY,
+    CHROME_UA, GITHUB_REPO, MAX_COMPLETED_DOWNLOADS, MAX_QUEUE_ITEMS, MAX_TERMINAL_LOGS,
+    TEXT_MUTED, TEXT_PRIMARY,
 };
 use crate::probe::{
-    compute_ffmpeg_progress, parse_ffmpeg_header_duration, parse_ffmpeg_header_fps,
-    probe_stream_for_progress, read_cr_lf_lines,
+    compute_ffmpeg_progress, estimate_download_size_bytes, parse_ffmpeg_header_duration,
+    parse_ffmpeg_header_fps, probe_stream_for_progress, read_cr_lf_lines,
 };
+use crate::queue;
+use crate::session::{self, SessionJob, SessionState};
 #[cfg(target_os = "windows")]
 use crate::process::CREATE_NO_WINDOW;
 use crate::process::{kill_process_tree_by_pid, set_process_tree_paused, spawn_worker};
@@ -36,6 +41,33 @@ use crate::updater::{
     check_github_latest_release, cleanup_leftover_update_files,
     cleanup_leftover_update_files_async, download_and_install_update,
 };
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Sums yt-dlp sidecar bytes (`*.part`, `*.part-Frag*`) for an output path.
+fn partial_output_bytes(final_output: &std::path::Path) -> Option<u64> {
+    let parent = final_output.parent()?;
+    let name = final_output.file_name()?.to_str()?;
+    let entries = std::fs::read_dir(parent).ok()?;
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if file_name.starts_with(name) && file_name.contains(".part") {
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    (total > 0).then_some(total)
+}
 
 /// Cached formatted count strings so steady frames avoid repeated `format!` allocations.
 pub(crate) struct CachedCountLabels {
@@ -48,10 +80,12 @@ pub(crate) struct CachedCountLabels {
     logs_len: usize,
     pub logs_header: String,
     pub logs_badge: String,
+    channels_len: usize,
+    pub channels_badge: String,
 }
 
 impl CachedCountLabels {
-    fn new(active: usize, completed: usize, logs: usize) -> Self {
+    fn new(active: usize, completed: usize, logs: usize, channels: usize) -> Self {
         Self {
             active_len: active,
             active_header: format!("· {}", active),
@@ -62,10 +96,12 @@ impl CachedCountLabels {
             logs_len: logs,
             logs_header: format!("· {} lines", logs),
             logs_badge: logs.to_string(),
+            channels_len: channels,
+            channels_badge: channels.to_string(),
         }
     }
 
-    fn sync(&mut self, active: usize, completed: usize, logs: usize) {
+    fn sync(&mut self, active: usize, completed: usize, logs: usize, channels: usize) {
         if active != self.active_len {
             self.active_len = active;
             self.active_header = format!("· {}", active);
@@ -80,6 +116,10 @@ impl CachedCountLabels {
             self.logs_len = logs;
             self.logs_header = format!("· {} lines", logs);
             self.logs_badge = logs.to_string();
+        }
+        if channels != self.channels_len {
+            self.channels_len = channels;
+            self.channels_badge = channels.to_string();
         }
     }
 }
@@ -99,7 +139,9 @@ pub struct FiveKdApp {
     pub(crate) paste_notice: Option<(String, Instant)>,
 
     pub(crate) preview_state: VodPreviewState,
+    pub(crate) preview_cache: preview::PreviewCache,
     pub(crate) preview_request_id: u64,
+    pub(crate) preview_waiting_for_tools: bool,
     pub(crate) last_observed_url: String,
     pub(crate) pending_preview_url: Option<(String, Instant)>,
 
@@ -120,6 +162,16 @@ pub struct FiveKdApp {
     pub(crate) update_state: UpdateState,
     pub(crate) update_banner_dismissed: bool,
     pub(crate) should_exit_for_update: bool,
+    pub(crate) dependency_phase: BootstrapPhase,
+    pub(crate) auto_resume: bool,
+    pub(crate) session_dirty: bool,
+    pub(crate) last_session_save: Instant,
+    pub(crate) channels_state: ChannelsState,
+    pub(crate) channel_input: String,
+    pub(crate) auto_archive_enabled: bool,
+    pub(crate) channel_poll_seconds: u64,
+    pub(crate) channel_poll_inflight: bool,
+    pub(crate) last_channel_poll: Option<Instant>,
 
     pub(crate) active_downloads: Vec<DownloadItem>,
     pub(crate) completed_downloads: Vec<DownloadItem>,
@@ -209,12 +261,14 @@ impl FiveKdApp {
         };
 
         let initial_logs_len = logs.len();
+        let auto_resume = cfg.auto_resume;
+        let channels_state = channels::load_channels();
         let mut app = Self {
             current_tab: Tab::Downloads,
             zoom_percent: cfg.zoom_percent,
             applied_zoom_percent: 0, // Applies saved zoom_percent on the very first frame
             zoom_label: format!("{}%", cfg.zoom_percent),
-            count_labels: CachedCountLabels::new(0, 0, initial_logs_len),
+            count_labels: CachedCountLabels::new(0, 0, initial_logs_len, channels_state.channels.len()),
             url_input: String::new(),
             start_time: String::new(),
             end_time: String::new(),
@@ -223,7 +277,9 @@ impl FiveKdApp {
             output_path: cfg.output_path,
             paste_notice: None,
             preview_state: VodPreviewState::Idle,
+            preview_cache: preview::PreviewCache::default(),
             preview_request_id: 0,
+            preview_waiting_for_tools: false,
             last_observed_url: String::new(),
             pending_preview_url: None,
             trim_active_handle: TrimHandle::Start,
@@ -242,6 +298,16 @@ impl FiveKdApp {
             update_state: UpdateState::Idle,
             update_banner_dismissed: false,
             should_exit_for_update: false,
+            dependency_phase: BootstrapPhase::Unknown,
+            auto_resume,
+            session_dirty: false,
+            last_session_save: Instant::now(),
+            channels_state,
+            channel_input: String::new(),
+            auto_archive_enabled: cfg.auto_archive_enabled,
+            channel_poll_seconds: cfg.channel_poll_seconds,
+            channel_poll_inflight: false,
+            last_channel_poll: None,
             active_downloads: Vec::new(),
             completed_downloads: Vec::new(),
             terminal_logs: logs,
@@ -254,8 +320,252 @@ impl FiveKdApp {
         if app.check_updates_on_launch && !app.github_repo.trim().is_empty() {
             app.check_for_updates();
         }
+        let restored = session::load_session().restored(app.auto_resume);
+        app.restore_session(restored);
+        app.start_dependency_bootstrap();
 
         app
+    }
+
+    fn restore_session(&mut self, state: SessionState) {
+        let mut max_id = 0usize;
+        let queue_len = state.queue.len();
+        let recent_len = state.recent.len();
+        for job in state.queue {
+            max_id = max_id.max(job.id);
+            self.active_downloads.push(Self::job_to_item(job));
+        }
+        for job in state.recent {
+            max_id = max_id.max(job.id);
+            self.completed_downloads.push(Self::job_to_item(job));
+        }
+        self.completed_downloads.truncate(MAX_COMPLETED_DOWNLOADS);
+        self.active_downloads.truncate(MAX_QUEUE_ITEMS);
+        self.next_id = max_id + 1;
+        if queue_len > 0 || recent_len > 0 {
+            self.push_log(format!(
+                "[session] Restored {} queued/interrupted job(s) and {} recent job(s).",
+                queue_len, recent_len
+            ));
+        }
+        self.session_dirty = false;
+    }
+
+    fn job_to_item(job: SessionJob) -> DownloadItem {
+        let mut status_text = job.status_text;
+        if job.status == DownloadStatus::Interrupted {
+            if let Some(path) = &job.resolved_output {
+                if std::path::Path::new(&format!("{}.part", path)).exists() {
+                    status_text = "Interrupted · partial file found, resuming...".to_string();
+                }
+            }
+        }
+        DownloadItem {
+            id: job.id,
+            title: job.title,
+            url: if job.url.is_empty() {
+                job.source_url.clone()
+            } else {
+                job.url
+            },
+            source_url: job.source_url,
+            output_path: job.output_path,
+            resolved_output: job.resolved_output,
+            saved_file_path: job.saved_file_path,
+            specs: job.specs,
+            progress: job.progress,
+            status_text,
+            last_status_text: String::new(),
+            status: job.status,
+            paused: false,
+            start_requested: job.start_requested,
+            start_time: job.start_time,
+            end_time: job.end_time,
+            resolution: Resolution::from_short_label(&job.resolution),
+            container_ext: ContainerExt::from_str(&job.container_ext),
+            prefetched_meta: None,
+            pause_flag: Arc::new(AtomicBool::new(false)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            child_pid: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn job_from_item(item: &DownloadItem) -> SessionJob {
+        SessionJob {
+            id: item.id,
+            source_url: item.source_url.clone(),
+            title: item.title.clone(),
+            url: item.url.clone(),
+            output_path: item.output_path.clone(),
+            resolved_output: item.resolved_output.clone(),
+            saved_file_path: item.saved_file_path.clone(),
+            specs: item.specs.clone(),
+            progress: item.progress,
+            status_text: item.status_text.clone(),
+            status: item.status,
+            start_requested: item.start_requested,
+            start_time: item.start_time.clone(),
+            end_time: item.end_time.clone(),
+            resolution: item.resolution.short_label().to_string(),
+            container_ext: item.container_ext.as_str().to_string(),
+        }
+    }
+
+    fn persist_session(&mut self) {
+        let state = SessionState {
+            queue: self
+                .active_downloads
+                .iter()
+                .map(Self::job_from_item)
+                .collect(),
+            recent: self
+                .completed_downloads
+                .iter()
+                .map(Self::job_from_item)
+                .collect(),
+        };
+        match session::save_session(&state) {
+            Ok(()) => self.session_dirty = false,
+            Err(error) => self.push_log(format!("[session error] {}", error)),
+        }
+        self.last_session_save = Instant::now();
+    }
+
+    fn mark_session_dirty(&mut self) {
+        self.session_dirty = true;
+    }
+
+    fn save_channels_state(&mut self) {
+        if let Err(error) = channels::save_channels(&self.channels_state) {
+            self.push_log(format!("[channels error] {}", error));
+        }
+    }
+
+    fn follow_channel(&mut self, raw: &str) {
+        let Some(slug) = channels::normalize_slug(raw) else {
+            self.push_log("[channels] Enter a valid Kick channel name or URL.".to_string());
+            return;
+        };
+        if self
+            .channels_state
+            .channels
+            .iter()
+            .any(|channel| channel.slug == slug)
+        {
+            self.push_log(format!("[channels] Already following '{}'.", slug));
+            return;
+        }
+        self.channels_state
+            .channels
+            .push(channels::FollowedChannel::new(slug.clone()));
+        self.save_channels_state();
+        self.push_log(format!("[channels] Following '{}' (first poll seeds).", slug));
+    }
+
+    fn start_channel_poll(&mut self) {
+        if self.channel_poll_inflight {
+            return;
+        }
+        let followed = self.channels_state.channels.clone();
+        if !followed.iter().any(|channel| channel.enabled) {
+            return;
+        }
+        self.channel_poll_inflight = true;
+        self.last_channel_poll = Some(Instant::now());
+        let tx_worker = self.tx.clone();
+        let notifier_worker = self.notifier.clone();
+        let tx_send = self.tx.clone();
+        let notifier_send = self.notifier.clone();
+        spawn_worker("channels", tx_send, notifier_send, move || {
+            for result in channels::poll_enabled(&followed) {
+                let _ = tx_worker.send(WorkerEvent::ChannelPolled(result));
+                notifier_worker.wake_throttled();
+            }
+            let _ = tx_worker.send(WorkerEvent::ChannelPollDone);
+            notifier_worker.wake_immediate();
+        });
+    }
+
+    fn handle_channel_result(&mut self, result: channels::ChannelPollResult) {
+        if let Some(error) = result.error {
+            self.push_log(format!(
+                "[channels] '{}' check failed (will retry): {}",
+                result.slug, error
+            ));
+            return;
+        }
+        let Some(index) = self
+            .channels_state
+            .channels
+            .iter()
+            .position(|channel| channel.slug == result.slug)
+        else {
+            return;
+        };
+        let seed = self.channels_state.channels[index].last_checked.is_none();
+        let fresh = if seed || self.auto_archive_enabled {
+            channels::take_new(
+                &mut self.channels_state.channels[index],
+                &result.items,
+                seed,
+            )
+        } else {
+            Vec::new()
+        };
+        self.channels_state.channels[index].last_checked = Some(now_epoch_secs());
+        if seed {
+            self.push_log(format!(
+                "[channels] Seeded '{}' with {} existing item(s); future items will auto-queue.",
+                result.slug,
+                result.items.len()
+            ));
+        } else if !self.auto_archive_enabled && !result.items.is_empty() {
+            self.push_log(format!(
+                "[channels] Auto-archive paused; '{}' items stay queued for when you re-enable it.",
+                result.slug
+            ));
+        }
+        for item in fresh {
+            self.push_log(format!("[auto-archive] {} -> {}", result.slug, item.title));
+            self.enqueue_url(item.url, true);
+        }
+        self.save_channels_state();
+        self.mark_session_dirty();
+    }
+
+    pub(crate) fn start_dependency_bootstrap(&mut self) {
+        if matches!(
+            self.dependency_phase,
+            BootstrapPhase::Checking | BootstrapPhase::Installing { .. }
+        ) {
+            return;
+        }
+        self.dependency_phase = BootstrapPhase::Checking;
+        let tx = self.tx.clone();
+        let notifier = self.notifier.clone();
+        let tx_worker = tx.clone();
+        let notifier_worker = notifier.clone();
+        spawn_worker("deps", tx, notifier, move || {
+            let tx_emit = tx_worker.clone();
+            let notifier_emit = notifier_worker.clone();
+            let result = deps::bootstrap_tools(move |event| match event {
+                deps::BootstrapEvent::Phase(phase) => {
+                    let _ = tx_emit.send(WorkerEvent::DependencyPhase(phase));
+                    notifier_emit.wake_throttled();
+                }
+                deps::BootstrapEvent::Log(line) => {
+                    let _ = tx_emit.send(WorkerEvent::Log(line));
+                    notifier_emit.wake_throttled();
+                }
+            });
+            if let Err(error) = result {
+                let _ = tx_worker.send(WorkerEvent::Log(format!("[deps error] {}", error)));
+                let _ = tx_worker.send(WorkerEvent::DependencyPhase(BootstrapPhase::Failed {
+                    message: error,
+                }));
+                notifier_worker.wake_immediate();
+            }
+        });
     }
 
     pub(crate) fn persist_config(&mut self) {
@@ -270,6 +580,9 @@ impl FiveKdApp {
             } else {
                 self.github_repo.trim().to_string()
             },
+            auto_resume: self.auto_resume,
+            auto_archive_enabled: self.auto_archive_enabled,
+            channel_poll_seconds: self.channel_poll_seconds,
         };
         if let Err(err) = save_app_config(&cfg) {
             self.push_log(format!("[config error] Failed to save config: {}", err));
@@ -423,6 +736,11 @@ impl FiveKdApp {
     }
 
     pub(crate) fn cancel_download(&mut self, id: usize) {
+        self.cancel_download_inner(id);
+        self.pump_queue();
+    }
+
+    fn cancel_download_inner(&mut self, id: usize) {
         if let Some(pos) = self.active_downloads.iter().position(|i| i.id == id) {
             let mut item = self.active_downloads.remove(pos);
             item.cancel_flag.store(true, Ordering::SeqCst);
@@ -439,68 +757,219 @@ impl FiveKdApp {
                 "[cancel] Download #{} canceled by user: {}",
                 id, item.title
             ));
+            if let Some(path) = &item.resolved_output {
+                session::cleanup_partial_output(std::path::Path::new(path));
+            }
             item.status = DownloadStatus::Canceled;
             item.status_text = "Canceled by user".to_string();
             self.push_completed(item);
+            self.mark_session_dirty();
         }
     }
 
-    pub(crate) fn start_download(&mut self) {
-        let raw_url = self.url_input.trim().to_string();
-        if raw_url.is_empty() || !self.has_chosen_folder() {
-            return;
+    fn enqueue_url(&mut self, raw_url: String, start_requested: bool) -> bool {
+        if self.active_downloads.len() >= MAX_QUEUE_ITEMS {
+            self.push_log(format!(
+                "[queue] Queue full ({} items); skipped {}.",
+                MAX_QUEUE_ITEMS, raw_url
+            ));
+            return false;
         }
-
+        let normalized = queue::normalize_url(&raw_url);
+        let duplicate = self
+            .active_downloads
+            .iter()
+            .any(|item| queue::normalize_url(&item.source_url) == normalized);
+        if duplicate {
+            self.push_log(format!("[queue] Duplicate skipped: {}", raw_url));
+            return false;
+        }
         let prefetched_meta = match &self.preview_state {
-            VodPreviewState::Ready(data) if data.source_url == raw_url => Some(data.meta.clone()),
+            VodPreviewState::Ready(data)
+                if queue::normalize_url(&data.source_url) == queue::normalize_url(&raw_url) =>
+            {
+                Some(data.meta.clone())
+            }
             _ => None,
         };
 
         let id = self.next_id;
         self.next_id += 1;
 
-        let start_t = self.start_time.trim().to_string();
-        let end_t = self.end_time.trim().to_string();
         let res = self.resolution;
         let ext = self.container_ext;
+        let start_time = self.start_time.trim().to_string();
+        let end_time = self.end_time.trim().to_string();
         let custom_out = self.output_path.trim().to_string();
-
-        let pause_flag = Arc::new(AtomicBool::new(false));
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let child_pid = Arc::new(Mutex::new(None));
-
         let initial_title = prefetched_meta
             .as_ref()
             .map(|m| format!("{} ({})", m.session_title, m.duration_formatted))
-            .unwrap_or_else(|| format!("Extracting VOD: {}", raw_url));
-        let initial_status = if prefetched_meta.is_some() {
-            "Preparing stream via yt-dlp + ffmpeg...".to_string()
-        } else {
-            "Extracting Master M3U8 URL from Kick...".to_string()
-        };
-
+            .unwrap_or_else(|| format!("Queued: {}", raw_url));
         let item = DownloadItem {
             id,
             title: initial_title,
             url: raw_url.clone(),
-            output_path: custom_out.clone(),
+            source_url: raw_url,
+            output_path: custom_out,
+            resolved_output: None,
             saved_file_path: None,
             specs: format!("{} · {}", res.short_label(), ext.upper()),
             progress: 0.0,
-            status_text: initial_status.clone(),
-            last_status_text: initial_status,
-            status: DownloadStatus::Active,
+            status_text: "Queued".to_string(),
+            last_status_text: "Queued".to_string(),
+            status: DownloadStatus::Queued,
             paused: false,
-            pause_flag: pause_flag.clone(),
-            cancel_flag: cancel_flag.clone(),
-            child_pid: child_pid.clone(),
+            start_requested,
+            start_time,
+            end_time,
+            resolution: res,
+            container_ext: ext,
+            prefetched_meta,
+            pause_flag: Arc::new(AtomicBool::new(false)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            child_pid: Arc::new(Mutex::new(None)),
+        };
+        self.active_downloads.push(item);
+        self.mark_session_dirty();
+        true
+    }
+
+    pub(crate) fn pump_queue(&mut self) {
+        let statuses: Vec<DownloadStatus> =
+            self.active_downloads.iter().map(|item| item.status).collect();
+        let requested: Vec<bool> = self
+            .active_downloads
+            .iter()
+            .map(|item| item.start_requested)
+            .collect();
+        let Some(pos) = queue::next_start_index(&statuses, &requested) else {
+            return;
         };
 
-        self.active_downloads.insert(0, item);
-        self.url_input.clear();
-        self.last_observed_url.clear();
-        self.dismiss_vod_preview();
+        {
+            let item = &mut self.active_downloads[pos];
+            item.status = DownloadStatus::Active;
+            item.paused = false;
+            item.status_text = if item.prefetched_meta.is_some() {
+                "Preparing stream via yt-dlp + ffmpeg...".to_string()
+            } else {
+                "Extracting Master M3U8 URL from Kick...".to_string()
+            };
+            item.last_status_text = item.status_text.clone();
+        }
 
+        let item = self.active_downloads[pos].clone();
+        self.mark_session_dirty();
+        self.push_log(format!(
+            "[queue] Starting download #{}: {}",
+            item.id, item.title
+        ));
+        self.spawn_item_download(item);
+    }
+
+    pub(crate) fn start_all_queued(&mut self) {
+        for item in &mut self.active_downloads {
+            if matches!(item.status, DownloadStatus::Queued | DownloadStatus::Interrupted) {
+                item.start_requested = true;
+            }
+        }
+        self.pump_queue();
+    }
+
+    pub(crate) fn start_queued_download(&mut self, id: usize) {
+        if let Some(item) = self
+            .active_downloads
+            .iter_mut()
+            .find(|item| {
+                item.id == id
+                    && matches!(
+                        item.status,
+                        DownloadStatus::Queued | DownloadStatus::Interrupted
+                    )
+            })
+        {
+            item.start_requested = true;
+        }
+        self.pump_queue();
+    }
+
+    pub(crate) fn cancel_all_queued(&mut self) {
+        let ids: Vec<usize> = self
+            .active_downloads
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.status,
+                    DownloadStatus::Queued | DownloadStatus::Interrupted
+                )
+            })
+            .map(|item| item.id)
+            .collect();
+        for id in ids {
+            self.cancel_download_inner(id);
+        }
+        self.pump_queue();
+    }
+
+    pub(crate) fn start_download(&mut self) {
+        let input = self.url_input.trim().to_string();
+        if input.is_empty() || !self.has_chosen_folder() {
+            return;
+        }
+        if let Err(error) = deps::resolve_all() {
+            self.push_log(format!("[deps] Cannot start download yet: {}", error));
+            self.start_dependency_bootstrap();
+            return;
+        }
+
+        let mut existing: Vec<String> = self
+            .active_downloads
+            .iter()
+            .map(|item| queue::normalize_url(&item.source_url))
+            .collect();
+        let mut added = 0usize;
+        for raw_url in queue::split_urls(&input) {
+            if !looks_like_supported_preview_url(&raw_url) {
+                self.push_log(format!("[queue] Skipped unsupported URL: {}", raw_url));
+                continue;
+            }
+            let key = queue::normalize_url(&raw_url);
+            if existing.iter().any(|url| url == &key) {
+                self.push_log(format!("[queue] Skipped duplicate URL: {}", raw_url));
+                continue;
+            }
+            existing.push(key);
+            if self.enqueue_url(raw_url, true) {
+                added += 1;
+            }
+        }
+
+        if added > 0 {
+            self.url_input.clear();
+            self.last_observed_url.clear();
+            self.dismiss_vod_preview();
+            self.pump_queue();
+        } else {
+            self.push_log("[queue] No new URLs were added.".to_string());
+        }
+    }
+
+    fn spawn_item_download(&mut self, item: DownloadItem) {
+        let DownloadItem {
+            id,
+            source_url: raw_url,
+            output_path: custom_out,
+            start_time: start_t,
+            end_time: end_t,
+            resolution: res,
+            container_ext: ext,
+            prefetched_meta,
+            resolved_output,
+            pause_flag,
+            cancel_flag,
+            child_pid,
+            ..
+        } = item;
         let tx = self.tx.clone();
         let notifier = self.notifier.clone();
         let tx_worker = tx.clone();
@@ -568,15 +1037,33 @@ impl FiveKdApp {
                 thread::sleep(Duration::from_millis(120));
             }
 
-            // Pull the VOD/Clip title and make it the name of the output file
-            let final_output = build_output_filepath(
-                &custom_out,
-                &extracted.session_title,
-                &extracted.channel_slug,
-                ext.as_str(),
-            );
+            // Pull the VOD/Clip title and make it the name of the output file.
+            // Resuming must keep the exact path so the existing .part file resumes.
+            let final_output = resolved_output.unwrap_or_else(|| {
+                build_output_filepath(
+                    &custom_out,
+                    &extracted.session_title,
+                    &extracted.channel_slug,
+                    ext.as_str(),
+                )
+            });
 
-            let mut cmd = Command::new("yt-dlp");
+            if let Some(expected) = estimate_download_size_bytes(&extracted, res, &start_t, &end_t)
+            {
+                if let Some(partial) = partial_output_bytes(std::path::Path::new(&final_output)) {
+                    if expected > 0 && partial > 0 {
+                        let ratio = (partial as f64 / expected as f64).clamp(0.0, 0.99) as f32;
+                        let _ = tx_worker.send(WorkerEvent::Progress(
+                            id,
+                            ratio,
+                            "Resuming from partial file...".to_string(),
+                        ));
+                        notifier_worker.wake_immediate();
+                    }
+                }
+            }
+
+            let mut cmd = deps::tool_command(Tool::YtDlp);
             cmd.args([
                 "-f",
                 res.ytdlp_format(),
@@ -591,6 +1078,17 @@ impl FiveKdApp {
                 "--downloader",
                 "ffmpeg",
             ]);
+            match deps::resolve_all() {
+                Ok(tools) => {
+                    cmd.arg("--ffmpeg-location").arg(&tools.ffmpeg);
+                }
+                Err(error) => {
+                    let _ = tx_worker.send(WorkerEvent::Log(format!("[deps error] {}", error)));
+                    let _ = tx_worker.send(WorkerEvent::Finished(id, false, error, None));
+                    notifier_worker.wake_immediate();
+                    return;
+                }
+            }
 
             if !start_t.is_empty() || !end_t.is_empty() {
                 let mut ff_args = String::with_capacity(40);
@@ -625,6 +1123,7 @@ impl FiveKdApp {
                 ">>> Saving VOD/Clip as -> {}",
                 final_output
             )));
+            let _ = tx_worker.send(WorkerEvent::ResolvedOutput(id, final_output.clone()));
             notifier_worker.wake_immediate();
 
             match cmd.spawn() {
@@ -787,6 +1286,7 @@ impl FiveKdApp {
                             item.status_text = active_msg;
                         }
                     }
+                    self.mark_session_dirty();
                 }
                 WorkerEvent::Progress(id, prog, status) => {
                     if let Some(item) = self.active_downloads.iter_mut().find(|i| i.id == id) {
@@ -798,6 +1298,13 @@ impl FiveKdApp {
                             item.status_text = status;
                         }
                     }
+                    self.mark_session_dirty();
+                }
+                WorkerEvent::ResolvedOutput(id, path) => {
+                    if let Some(item) = self.active_downloads.iter_mut().find(|i| i.id == id) {
+                        item.resolved_output = Some(path);
+                    }
+                    self.persist_session();
                 }
                 WorkerEvent::Finished(id, success, msg, saved_path) => {
                     if let Some(pos) = self.active_downloads.iter().position(|i| i.id == id) {
@@ -811,6 +1318,7 @@ impl FiveKdApp {
                         item.saved_file_path = saved_path;
                         item.status_text = msg;
                         self.push_completed(item);
+                        self.pump_queue();
                     }
                 }
                 WorkerEvent::VodPreviewReady {
@@ -828,10 +1336,13 @@ impl FiveKdApp {
                             )
                         });
                         self.preview_state = VodPreviewState::Ready(VodPreviewData {
-                            source_url,
+                            source_url: source_url.clone(),
                             meta,
                             thumbnail: tex,
                         });
+                        if let VodPreviewState::Ready(data) = &self.preview_state {
+                            self.preview_cache.put(&source_url, data.clone());
+                        }
                     }
                 }
                 WorkerEvent::VodPreviewFailed {
@@ -920,6 +1431,28 @@ impl FiveKdApp {
                 WorkerEvent::UpdateFailed(err) => {
                     self.update_state = UpdateState::Error(err);
                 }
+                WorkerEvent::DependencyPhase(phase) => {
+                    let became_ready = !matches!(self.dependency_phase, BootstrapPhase::Ready { .. })
+                        && matches!(phase, BootstrapPhase::Ready { .. });
+                    self.dependency_phase = phase;
+                    if became_ready && self.preview_waiting_for_tools {
+                        self.preview_waiting_for_tools = false;
+                        if let VodPreviewState::Error { url, .. } = &self.preview_state {
+                            let url = url.clone();
+                            self.trigger_vod_preview(url);
+                        }
+                    }
+                }
+                WorkerEvent::ChannelPolled(result) => {
+                    self.handle_channel_result(result);
+                    if matches!(self.dependency_phase, BootstrapPhase::Ready { .. }) {
+                        self.pump_queue();
+                    }
+                }
+                WorkerEvent::ChannelPollDone => {
+                    self.channel_poll_inflight = false;
+                    self.save_channels_state();
+                }
             }
         }
     }
@@ -928,11 +1461,38 @@ impl FiveKdApp {
 impl eframe::App for FiveKdApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_inflight_seek_frame();
+        self.persist_session();
         self.persist_config();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
+
+        if matches!(self.dependency_phase, BootstrapPhase::Ready { .. }) {
+            self.pump_queue();
+        }
+        if self.session_dirty && self.last_session_save.elapsed() >= Duration::from_secs(2) {
+            self.persist_session();
+        }
+        let has_enabled_channels = self
+            .channels_state
+            .channels
+            .iter()
+            .any(|channel| channel.enabled);
+        if !self.channel_poll_inflight && has_enabled_channels {
+            let interval = self.channel_poll_seconds.clamp(120, 86_400);
+            let due = self
+                .last_channel_poll
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(interval));
+            if due {
+                self.start_channel_poll();
+            } else if let Some(last) = self.last_channel_poll {
+                let remaining = interval.saturating_sub(last.elapsed().as_secs());
+                ctx.request_repaint_after(Duration::from_secs(remaining.max(1)));
+            }
+        } else if self.channel_poll_inflight {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
 
         if self.should_exit_for_update {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -944,6 +1504,7 @@ impl eframe::App for FiveKdApp {
             self.active_downloads.len(),
             self.completed_downloads.len(),
             self.terminal_logs.len(),
+            self.channels_state.channels.len(),
         );
 
         // Only mutate zoom factor when user changes zoom (zero overhead on steady frames)
@@ -1017,6 +1578,7 @@ impl eframe::App for FiveKdApp {
 
                 match self.current_tab {
                     Tab::Downloads => self.render_downloads_tab(ctx, ui),
+                    Tab::Channels => self.render_channels_tab(ui),
                     Tab::Terminal => self.render_terminal_tab(ui),
                     Tab::Completed => self.render_completed_tab(ui),
                     Tab::About => self.render_about_tab(ui),

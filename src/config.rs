@@ -129,6 +129,18 @@ fn default_check_updates() -> bool {
     true
 }
 
+fn default_auto_archive() -> bool {
+    true
+}
+
+fn default_auto_resume() -> bool {
+    true
+}
+
+fn default_channel_poll_seconds() -> u64 {
+    300
+}
+
 /// Persistent user configuration saved across app restarts.
 #[derive(Serialize, Deserialize)]
 pub struct AppConfig {
@@ -144,6 +156,12 @@ pub struct AppConfig {
     pub check_updates_on_launch: bool,
     #[serde(default)]
     pub github_repo: String,
+    #[serde(default = "default_auto_resume")]
+    pub auto_resume: bool,
+    #[serde(default = "default_auto_archive")]
+    pub auto_archive_enabled: bool,
+    #[serde(default = "default_channel_poll_seconds")]
+    pub channel_poll_seconds: u64,
 }
 
 impl Default for AppConfig {
@@ -155,6 +173,9 @@ impl Default for AppConfig {
             container_ext: "mkv".to_string(),
             check_updates_on_launch: true,
             github_repo: String::new(),
+            auto_resume: true,
+            auto_archive_enabled: true,
+            channel_poll_seconds: default_channel_poll_seconds(),
         }
     }
 }

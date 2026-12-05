@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::model::{ExtractedVodMeta, WorkerEvent, CHROME_UA};
+use crate::deps::{self, Tool};
 #[cfg(target_os = "windows")]
 use crate::process::CREATE_NO_WINDOW;
 
@@ -678,7 +679,7 @@ fn ytdlp_extract_kick_fallback(
     let _ = tx.send(WorkerEvent::Log(
         "[extractor] Trying yt-dlp metadata extraction fallback...".to_string(),
     ));
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = deps::tool_command(Tool::YtDlp);
     cmd.args([
         "--dump-single-json",
         "--no-warnings",

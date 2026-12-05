@@ -6,7 +6,7 @@ use std::io::Cursor;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 #[cfg(not(target_os = "android"))]
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 #[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -14,6 +14,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use crate::config::Resolution;
+use crate::deps::{self, Tool};
 #[cfg(not(target_os = "android"))]
 use crate::extract::shared_http_client;
 use crate::hls::probe_hls_stream;
@@ -234,7 +235,7 @@ fn run_ffmpeg_single_frame(
         return None;
     }
     let seek_arg = format!("{:.3}", seek_secs.max(0.0));
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = deps::tool_command(Tool::Ffmpeg);
     cmd.args([
         "-hide_banner",
         "-loglevel",
@@ -461,7 +462,7 @@ pub fn estimate_download_size_bytes(
 #[cfg(not(target_os = "android"))]
 pub fn probe_with_ffprobe(url: &str) -> StreamProbeInfo {
     let mut info = StreamProbeInfo::default();
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = deps::tool_command(Tool::Ffprobe);
     cmd.args([
         "-v",
         "error",

@@ -73,6 +73,25 @@ pub fn draw_nav_icon(ui: &mut egui::Ui, tab: Tab, size: f32, color: Color32) {
                 stroke,
             ));
         }
+        Tab::Channels => {
+            let center = rect.center();
+            painter.circle_stroke(center, s * 0.38, stroke);
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(ox + s * 0.50, oy + s * 0.12),
+                    Pos2::new(ox + s * 0.50, oy + s * 0.50),
+                ],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    Pos2::new(ox + s * 0.26, oy + s * 0.70),
+                    Pos2::new(ox + s * 0.50, oy + s * 0.50),
+                    Pos2::new(ox + s * 0.74, oy + s * 0.70),
+                ],
+                stroke,
+            ));
+        }
         Tab::Terminal => {
             let box_rect = Rect::from_min_max(
                 Pos2::new(ox + s * 0.12, oy + s * 0.18),

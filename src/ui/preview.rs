@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::deps;
 use crate::extract::{extract_kick_vod, looks_like_supported_preview_url, sanitize_filename};
 use crate::hls::probe_hls_variants_for_preview;
 use crate::model::{
-    ExtractedVodMeta, TrimHandle, VodPreviewState, WorkerEvent, ACCENT_GREEN, BG_ELEVATED,
+    ExtractedVodMeta, TrimHandle, VodPreviewData, VodPreviewState, WorkerEvent, ACCENT_GREEN, BG_ELEVATED,
     BG_SURFACE, BORDER_HOVER, BORDER_SUBTLE, STATUS_CANCELED, TEXT_MUTED, TEXT_PRIMARY,
 };
 use crate::probe::{
@@ -22,6 +23,48 @@ use crate::updater::format_bytes;
 
 use super::widgets::styled_secondary_btn;
 use super::FiveKdApp;
+
+const PREVIEW_CACHE_CAP: usize = 16;
+const PREVIEW_CACHE_TTL: Duration = Duration::from_secs(600);
+
+pub(crate) use crate::queue::normalize_url as normalize_preview_url;
+
+fn put_capped<T>(
+    entries: &mut Vec<(String, Instant, T)>,
+    key: String,
+    value: T,
+) {
+    entries.retain(|(existing, _, _)| existing != &key);
+    entries.insert(0, (key, Instant::now(), value));
+    entries.truncate(PREVIEW_CACHE_CAP);
+}
+
+#[derive(Default)]
+pub(crate) struct PreviewCache {
+    entries: Vec<(String, Instant, VodPreviewData)>,
+}
+
+impl PreviewCache {
+    fn get(&mut self, raw: &str) -> Option<&VodPreviewData> {
+        let key = normalize_preview_url(raw);
+        let index = self.entries.iter().position(|(existing, _, _)| existing == &key)?;
+        if self.entries[index].1.elapsed() > PREVIEW_CACHE_TTL {
+            self.entries.remove(index);
+            return None;
+        }
+        Some(&self.entries[index].2)
+    }
+
+    pub(crate) fn put(&mut self, raw: &str, data: VodPreviewData) {
+        put_capped(&mut self.entries, normalize_preview_url(raw), data);
+    }
+
+    fn remove(&mut self, raw: &str) {
+        let key = normalize_preview_url(raw);
+        self.entries
+            .retain(|(existing, _, _)| existing != &key);
+    }
+}
 
 impl FiveKdApp {
     pub(crate) fn cancel_inflight_seek_frame(&mut self) {
@@ -202,6 +245,7 @@ impl FiveKdApp {
     }
 
     pub(crate) fn dismiss_vod_preview(&mut self) {
+        self.preview_waiting_for_tools = false;
         self.preview_request_id = self.preview_request_id.wrapping_add(1);
         self.pending_preview_url = None;
         self.preview_state = VodPreviewState::Idle;
@@ -209,11 +253,40 @@ impl FiveKdApp {
     }
 
     pub(crate) fn trigger_vod_preview(&mut self, raw_url: String) {
+        let trimmed = raw_url.trim();
+        if looks_like_supported_preview_url(trimmed) {
+            if let Some(cached) = self.preview_cache.get(trimmed).cloned() {
+                self.preview_request_id = self.preview_request_id.wrapping_add(1);
+                self.pending_preview_url = None;
+                self.reset_trim_preview_state();
+                self.preview_state = VodPreviewState::Ready(cached);
+                return;
+            }
+        }
+        self.fetch_vod_preview(raw_url);
+    }
+
+    pub(crate) fn refresh_vod_preview(&mut self, raw_url: String) {
+        self.preview_cache.remove(&raw_url);
+        self.fetch_vod_preview(raw_url);
+    }
+
+    fn fetch_vod_preview(&mut self, raw_url: String) {
         let trimmed = raw_url.trim().to_string();
         if !looks_like_supported_preview_url(&trimmed) {
             self.dismiss_vod_preview();
             return;
         }
+        if deps::resolve_all().is_err() {
+            self.preview_waiting_for_tools = true;
+            self.preview_state = VodPreviewState::Error {
+                url: trimmed,
+                message: "Tools are still downloading. Preview will retry when ready.".to_string(),
+            };
+            self.start_dependency_bootstrap();
+            return;
+        }
+        self.preview_waiting_for_tools = false;
         self.preview_request_id = self.preview_request_id.wrapping_add(1);
         let req_id = self.preview_request_id;
         self.pending_preview_url = None;
@@ -719,7 +792,7 @@ impl FiveKdApp {
         match action {
             PanelAction::None => {}
             PanelAction::Dismiss => self.dismiss_vod_preview(),
-            PanelAction::Refresh(u) => self.trigger_vod_preview(u),
+            PanelAction::Refresh(u) => self.refresh_vod_preview(u),
         }
 
         ui.add_space(12.0);
@@ -1274,5 +1347,48 @@ impl FiveKdApp {
                     ));
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_preview_url_ignores_whitespace_host_case_slash_and_fragment() {
+        assert_eq!(
+            normalize_preview_url(" https://Kick.com/somevod/#chat "),
+            "https://kick.com/somevod"
+        );
+    }
+
+    #[test]
+    fn normalize_preview_url_keeps_query_that_identifies_clip() {
+        let a = normalize_preview_url("https://kick.com/x?clip=clip_aaa");
+        let b = normalize_preview_url("https://kick.com/x?clip=clip_bbb");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn cache_insert_replaces_same_key_and_evicts_oldest() {
+        let mut entries: Vec<(String, Instant, usize)> = Vec::new();
+        for i in 0..PREVIEW_CACHE_CAP {
+            put_capped(&mut entries, format!("url-{i}"), i);
+        }
+        assert_eq!(entries.len(), PREVIEW_CACHE_CAP);
+        assert_eq!(
+            entries.first().map(|(_, _, v)| *v),
+            Some(PREVIEW_CACHE_CAP - 1)
+        );
+
+        put_capped(&mut entries, "url-0".to_string(), 99);
+        assert_eq!(entries.len(), PREVIEW_CACHE_CAP);
+        assert_eq!(entries.first().map(|(_, _, v)| *v), Some(99));
+        assert_eq!(entries.iter().filter(|(k, _, _)| k == "url-0").count(), 1);
+
+        put_capped(&mut entries, "url-new".to_string(), 100);
+        assert_eq!(entries.len(), PREVIEW_CACHE_CAP);
+        assert!(entries.iter().any(|(k, _, _)| k == "url-new"));
+        assert!(!entries.iter().any(|(k, _, _)| k == "url-1"));
     }
 }

@@ -12,6 +12,7 @@ pub const INSTALLER_ASSET_NAME: &str = env!("FIVEKD_INSTALLER_ASSET");
 pub const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub const MAX_TERMINAL_LOGS: usize = 1500;
 pub const MAX_COMPLETED_DOWNLOADS: usize = 200;
+pub const MAX_QUEUE_ITEMS: usize = 500;
 
 // Refined pure-black palette with 60-30-10 discipline
 #[cfg(not(target_os = "android"))]
@@ -48,6 +49,7 @@ pub const RADIUS_CARD: f32 = 10.0;
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub enum Tab {
     Downloads,
+    Channels,
     Terminal,
     Completed,
     About,
@@ -99,6 +101,7 @@ pub struct CachedSeekFrame {
     pub texture: egui::TextureHandle,
 }
 
+#[derive(Clone)]
 #[cfg(not(target_os = "android"))]
 pub struct VodPreviewData {
     pub source_url: String,
@@ -119,9 +122,12 @@ pub enum VodPreviewState {
     },
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum DownloadStatus {
+    #[default]
+    Queued,
     Active,
+    Interrupted,
     Completed,
     Failed,
     Canceled,
@@ -130,7 +136,9 @@ pub enum DownloadStatus {
 impl DownloadStatus {
     pub fn label(self) -> &'static str {
         match self {
+            DownloadStatus::Queued => "Queued",
             DownloadStatus::Active => "Downloading",
+            DownloadStatus::Interrupted => "Interrupted",
             DownloadStatus::Completed => "Completed",
             DownloadStatus::Failed => "Failed",
             DownloadStatus::Canceled => "Canceled",
@@ -141,8 +149,9 @@ impl DownloadStatus {
     pub fn color(self) -> Color32 {
         match self {
             DownloadStatus::Active | DownloadStatus::Completed => ACCENT_GREEN,
+            DownloadStatus::Queued => TEXT_MUTED,
+            DownloadStatus::Interrupted | DownloadStatus::Canceled => STATUS_CANCELED,
             DownloadStatus::Failed => STATUS_FAILED,
-            DownloadStatus::Canceled => STATUS_CANCELED,
         }
     }
 }
@@ -152,14 +161,22 @@ pub struct DownloadItem {
     pub id: usize,
     pub title: String,
     pub url: String,
+    pub source_url: String,
     pub output_path: String,
     pub saved_file_path: Option<String>,
+    pub resolved_output: Option<String>,
     pub specs: String,
     pub progress: f32,
     pub status_text: String,
     pub last_status_text: String,
     pub status: DownloadStatus,
     pub paused: bool,
+    pub start_requested: bool,
+    pub start_time: String,
+    pub end_time: String,
+    pub resolution: crate::config::Resolution,
+    pub container_ext: crate::config::ContainerExt,
+    pub prefetched_meta: Option<ExtractedVodMeta>,
     pub pause_flag: Arc<AtomicBool>,
     pub cancel_flag: Arc<AtomicBool>,
     pub child_pid: Arc<Mutex<Option<u32>>>,
@@ -196,6 +213,7 @@ pub enum WorkerEvent {
     Extracted(usize, ExtractedVodMeta),
     Progress(usize, f32, String),
     Finished(usize, bool, String, Option<String>),
+    ResolvedOutput(usize, String),
     #[cfg(not(target_os = "android"))]
     VodPreviewReady {
         request_id: u64,
@@ -230,6 +248,11 @@ pub enum WorkerEvent {
     },
     UpdateReadyToRestart(String),
     UpdateFailed(String),
+    DependencyPhase(crate::deps::BootstrapPhase),
+    #[cfg(not(target_os = "android"))]
+    ChannelPolled(crate::channels::ChannelPollResult),
+    #[cfg(not(target_os = "android"))]
+    ChannelPollDone,
 }
 
 /// Event-driven UI wakeup handle: keeps idle CPU/GPU at 0% while throttling rapid worker output.
