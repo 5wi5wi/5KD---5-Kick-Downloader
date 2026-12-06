@@ -370,6 +370,53 @@ pub fn uuid_prefix_timestamp_ms(uuid: &str) -> i64 {
     0
 }
 
+/// Finds a Kick VOD manifest in watch-page HTML (`og:video` or JSON-LD `contentUrl`).
+fn find_manifest_in_html(html: &str) -> Option<String> {
+    const MARKERS: [&str; 3] = [
+        "property=\"og:video\" content=\"",
+        "property=\"og:video:url\" content=\"",
+        "\"contentUrl\":\"",
+    ];
+    for marker in MARKERS {
+        let Some(start) = html.find(marker) else {
+            continue;
+        };
+        let rest = &html[start + marker.len()..];
+        let Some(end) = rest.find('"') else {
+            continue;
+        };
+        let url = rest[..end]
+            .replace("&amp;", "&")
+            .replace("\\/", "/");
+        if url.starts_with("https://") && is_trusted_kick_stream_url(&url) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn fetch_watch_page_manifest(
+    client: &reqwest::blocking::Client,
+    watch_url: &str,
+    tx: &Sender<WorkerEvent>,
+) -> Option<String> {
+    let _ = tx.send(WorkerEvent::Log(
+        "[extractor] Reading playback URL from Kick watch page...".to_string(),
+    ));
+    let body = client
+        .get(watch_url)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .send()
+        .ok()
+        .filter(|response| response.status().is_success())
+        .and_then(|response| response.text().ok())
+        .or_else(|| curl_fetch_text(watch_url))?;
+    find_manifest_in_html(&body)
+}
+
 fn extract_thumb_ids(thumb: &str) -> Option<(&str, &str)> {
     let idx = thumb.find("video_thumbnails/")?;
     let rest = &thumb[idx + "video_thumbnails/".len()..];
@@ -1165,6 +1212,29 @@ pub fn extract_kick_vod(
     }
 
     // 3. Reconstruct AWS IVS path from thumbnail & UTC timestamp + prefixes.json
+    if let Some(m3u8_url) = fetch_watch_page_manifest(client, trimmed, tx) {
+        let _ = tx.send(WorkerEvent::Log(format!(
+            "[extractor] Resolved playback URL from watch page: {}",
+            m3u8_url
+        )));
+        return Ok(ExtractedVodMeta {
+            m3u8_url,
+            channel_slug,
+            session_title,
+            duration_formatted,
+            duration_secs: duration_secs_opt,
+            source_type: "Kick watch page".to_string(),
+            thumbnail_url,
+            published_at,
+            category,
+            views,
+            is_clip: false,
+            variants: Vec::new(),
+            preview_stream_url: None,
+            preview_segments: Arc::new(Vec::new()),
+        });
+    }
+
     let thumb_str = thumbnail_url.as_deref().unwrap_or("");
 
     let Some((session, segment)) = extract_thumb_ids(thumb_str) else {
@@ -1427,6 +1497,24 @@ mod tests {
             parse_kick_url("https://example.com/unrelated"),
             ParsedKickUrl::Unknown
         );
+    }
+
+    #[test]
+    fn finds_watch_page_manifest_and_rejects_untrusted_hosts() {
+        let html = r#"<meta property="og:video" content="https://stream.kick.com/ivs/v1/196233775518/abc/media/hls/master.m3u8" />"#;
+        assert_eq!(
+            find_manifest_in_html(html).as_deref(),
+            Some("https://stream.kick.com/ivs/v1/196233775518/abc/media/hls/master.m3u8")
+        );
+
+        let json_ld = r#"{"contentUrl":"https:\/\/stream.kick.com\/ivs\/v1\/196233775518\/abc\/media\/hls\/master.m3u8"}"#;
+        assert_eq!(
+            find_manifest_in_html(json_ld).as_deref(),
+            Some("https://stream.kick.com/ivs/v1/196233775518/abc/media/hls/master.m3u8")
+        );
+
+        let unsafe_html = r#"<meta property="og:video" content="https://evil.com/master.m3u8" />"#;
+        assert!(find_manifest_in_html(unsafe_html).is_none());
     }
 
     #[test]
