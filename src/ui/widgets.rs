@@ -23,7 +23,7 @@ pub fn draw_brand_mark(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(RADIUS_CONTROL), BG_SURFACE);
-    painter.rect_stroke(rect, Rounding::same(RADIUS_CONTROL), Stroke::new(1.25, ACCENT_GREEN));
+    painter.rect_stroke(rect, Rounding::same(RADIUS_CONTROL), Stroke::new(1.25_f32, ACCENT_GREEN));
 
     let s = rect.width();
     let ox = rect.min.x;
@@ -44,7 +44,7 @@ pub fn draw_nav_icon(ui: &mut egui::Ui, tab: Tab, size: f32, color: Color32) {
     let s = rect.width();
     let ox = rect.min.x;
     let oy = rect.min.y;
-    let stroke = Stroke::new(1.6, color);
+    let stroke = Stroke::new(1.6_f32, color);
 
     match tab {
         Tab::Downloads => {
@@ -168,7 +168,7 @@ pub fn draw_progress_row_colored(ui: &mut egui::Ui, progress: f32, fill_color: C
         });
         let painter = ui.painter();
         painter.rect_filled(track_rect, Rounding::same(RADIUS_TRACK), BG_ELEVATED);
-        painter.rect_stroke(track_rect, Rounding::same(RADIUS_TRACK), Stroke::new(1.0, BORDER_SUBTLE));
+        painter.rect_stroke(track_rect, Rounding::same(RADIUS_TRACK), Stroke::new(1.0_f32, BORDER_SUBTLE));
 
         let fill_w = (track_rect.width() * clamped).max(if clamped > 0.0 { 6.0 } else { 0.0 });
         if fill_w > 0.0 {
@@ -197,7 +197,7 @@ pub fn styled_secondary_btn(
 ) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).size(12.5).strong().color(text_color))
         .fill(BG_ELEVATED)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(Stroke::new(1.0_f32, border))
         .rounding(Rounding::same(RADIUS_CONTROL))
         .min_size(min_size)
 }

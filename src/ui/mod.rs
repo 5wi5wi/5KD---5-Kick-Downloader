@@ -195,43 +195,43 @@ impl FiveKdApp {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG_CANVAS;
         visuals.window_fill = BG_SURFACE;
-        visuals.window_stroke = Stroke::new(1.0, BORDER_HOVER);
+        visuals.window_stroke = Stroke::new(1.0_f32, BORDER_HOVER);
         visuals.window_rounding = Rounding::same(8.0);
         visuals.extreme_bg_color = BG_ELEVATED;
         visuals.faint_bg_color = BG_SURFACE;
         visuals.selection.bg_fill = ACCENT_TINT;
-        visuals.selection.stroke = Stroke::new(1.25, ACCENT_GREEN);
+        visuals.selection.stroke = Stroke::new(1.25_f32, ACCENT_GREEN);
         visuals.hyperlink_color = ACCENT_GREEN;
         visuals.override_text_color = Some(TEXT_PRIMARY);
 
         // Calm, modern interactive widget states
         visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_MUTED);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_MUTED);
         visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
 
         visuals.widgets.inactive.bg_fill = BG_ELEVATED;
         visuals.widgets.inactive.weak_bg_fill = BG_ELEVATED;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
         visuals.widgets.inactive.rounding = Rounding::same(6.0);
 
         visuals.widgets.hovered.bg_fill = BG_ELEVATED;
         visuals.widgets.hovered.weak_bg_fill = BG_ELEVATED;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_GREEN);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_GREEN);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
         visuals.widgets.hovered.rounding = Rounding::same(6.0);
 
         visuals.widgets.active.bg_fill = ACCENT_HOVER_BG;
         visuals.widgets.active.weak_bg_fill = ACCENT_HOVER_BG;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.25, ACCENT_GREEN);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0, ACCENT_GREEN);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.25_f32, ACCENT_GREEN);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, ACCENT_GREEN);
         visuals.widgets.active.rounding = Rounding::same(6.0);
 
         visuals.widgets.open.bg_fill = BG_ELEVATED;
         visuals.widgets.open.weak_bg_fill = BG_ELEVATED;
-        visuals.widgets.open.bg_stroke = Stroke::new(1.25, ACCENT_GREEN);
-        visuals.widgets.open.fg_stroke = Stroke::new(1.0, ACCENT_GREEN);
+        visuals.widgets.open.bg_stroke = Stroke::new(1.25_f32, ACCENT_GREEN);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, ACCENT_GREEN);
         visuals.widgets.open.rounding = Rounding::same(6.0);
 
         cc.egui_ctx.set_visuals(visuals);

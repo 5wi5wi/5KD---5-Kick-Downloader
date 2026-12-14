@@ -277,10 +277,6 @@ fn main() {
             if let Err(error) = res.compile() {
                 panic!("failed to embed Windows icon resource: {}", error);
             }
-            // winres links resource.lib through rustc-link-lib, which release LTO
-            // builds can drop. Pass the archive directly to binaries so the icon survives.
-            let resource_lib = out_dir.join("resource.lib");
-            println!("cargo:rustc-link-arg-bins={}", resource_lib.display());
         }
         if let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") {
             // installer.iss defaults MyIconFile to target\app_icon.ico (override with

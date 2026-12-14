@@ -385,7 +385,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(BG_SURFACE)
                     .rounding(Rounding::same(10.0))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::symmetric(14.0, 11.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -436,7 +436,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(BG_SURFACE)
                     .rounding(Rounding::same(10.0))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::symmetric(14.0, 11.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -522,7 +522,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(BG_SURFACE)
                     .rounding(Rounding::same(10.0))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -539,7 +539,7 @@ impl FiveKdApp {
                                 ui.painter().rect_stroke(
                                     resp.rect,
                                     Rounding::same(6.0),
-                                    Stroke::new(1.0, BORDER_SUBTLE),
+                                    Stroke::new(1.0_f32, BORDER_SUBTLE),
                                 );
                                 resp.rect
                             } else {
@@ -549,7 +549,7 @@ impl FiveKdApp {
                                 p.rect_stroke(
                                     rect,
                                     Rounding::same(6.0),
-                                    Stroke::new(1.0, BORDER_SUBTLE),
+                                    Stroke::new(1.0_f32, BORDER_SUBTLE),
                                 );
                                 let c = rect.center();
                                 p.add(Shape::convex_polygon(
@@ -821,7 +821,7 @@ impl FiveKdApp {
         ui.painter().hline(
             div_rect.x_range(),
             div_rect.center().y,
-            Stroke::new(1.0, BORDER_SUBTLE),
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
         );
         ui.add_space(10.0);
 
@@ -886,7 +886,7 @@ impl FiveKdApp {
                     let frame_resp = egui::Frame::none()
                         .fill(BG_ELEVATED)
                         .rounding(Rounding::same(8.0))
-                        .stroke(Stroke::new(1.0, border))
+                        .stroke(Stroke::new(1.0_f32, border))
                         .inner_margin(egui::Margin::symmetric(10.0, 5.0))
                         .show(ui, |ui| {
                             ui.add(egui::Label::new(job).selectable(false));
@@ -1063,7 +1063,7 @@ impl FiveKdApp {
         painter.rect_stroke(
             pill_rect,
             Rounding::same(track_bar_h * 0.5),
-            Stroke::new(1.0, BORDER_HOVER),
+            Stroke::new(1.0_f32, BORDER_HOVER),
         );
 
         let start_x = secs_to_x(start_s);
@@ -1080,7 +1080,7 @@ impl FiveKdApp {
                 painter.vline(
                     hx,
                     egui::Rangef::new(cy - track_bar_h * 0.5 + 1.0, cy + track_bar_h * 0.5 - 1.0),
-                    Stroke::new(1.5, Color32::from_rgba_unmultiplied(244, 246, 248, 200)),
+                    Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(244, 246, 248, 200)),
                 );
             }
         }
@@ -1097,7 +1097,7 @@ impl FiveKdApp {
                 painter.circle_stroke(
                     center,
                     outer_r + 0.75,
-                    Stroke::new(1.25, Color32::from_rgba_unmultiplied(244, 246, 248, 140)),
+                    Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(244, 246, 248, 140)),
                 );
             }
             painter.circle_filled(center, outer_r - 1.6, ACCENT_GREEN);
@@ -1156,7 +1156,7 @@ impl FiveKdApp {
                         .color(TEXT_PRIMARY),
                 )
                 .fill(BG_ELEVATED)
-                .stroke(Stroke::new(1.0, BORDER_HOVER))
+                .stroke(Stroke::new(1.0_f32, BORDER_HOVER))
                 .rounding(Rounding::same(5.0))
                 .min_size(Vec2::new(24.0, 20.0));
                 if ui
@@ -1174,7 +1174,7 @@ impl FiveKdApp {
                         .color(TEXT_PRIMARY),
                 )
                 .fill(BG_ELEVATED)
-                .stroke(Stroke::new(1.0, BORDER_HOVER))
+                .stroke(Stroke::new(1.0_f32, BORDER_HOVER))
                 .rounding(Rounding::same(5.0))
                 .min_size(Vec2::new(24.0, 20.0));
                 if ui
@@ -1253,7 +1253,7 @@ impl FiveKdApp {
                     let frame_resp = egui::Frame::none()
                         .fill(Color32::from_rgb(10, 11, 13))
                         .rounding(Rounding::same(6.0))
-                        .stroke(Stroke::new(1.0, BORDER_HOVER))
+                        .stroke(Stroke::new(1.0_f32, BORDER_HOVER))
                         .inner_margin(egui::Margin::same(pad))
                         .show(ui, |ui| {
                             let img_rect = if let Some(tid) = display_tex_id {
@@ -1264,7 +1264,7 @@ impl FiveKdApp {
                                 ui.painter().rect_stroke(
                                     r.rect,
                                     Rounding::same(3.0),
-                                    Stroke::new(1.25, Color32::from_rgb(228, 232, 238)),
+                                    Stroke::new(1.25_f32, Color32::from_rgb(228, 232, 238)),
                                 );
                                 r.rect
                             } else {
@@ -1275,7 +1275,7 @@ impl FiveKdApp {
                                 ui.painter().rect_stroke(
                                     r,
                                     Rounding::same(3.0),
-                                    Stroke::new(1.25, Color32::from_rgb(228, 232, 238)),
+                                    Stroke::new(1.25_f32, Color32::from_rgb(228, 232, 238)),
                                 );
                                 r
                             };
@@ -1349,7 +1349,7 @@ impl FiveKdApp {
                             Pos2::new(tip_x, base_y + 6.0),
                         ],
                         Color32::from_rgb(10, 11, 13),
-                        Stroke::new(1.0, BORDER_HOVER),
+                        Stroke::new(1.0_f32, BORDER_HOVER),
                     ));
                 });
         }

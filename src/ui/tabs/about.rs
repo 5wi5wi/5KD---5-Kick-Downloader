@@ -52,7 +52,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(BG_SURFACE)
                     .rounding(Rounding::same(RADIUS_CARD))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -93,7 +93,7 @@ impl FiveKdApp {
                                                 w.hovered.weak_bg_fill =
                                                     Color32::from_rgb(38, 255, 39);
                                                 w.hovered.bg_stroke = Stroke::new(
-                                                    1.0,
+                                                    1.0_f32,
                                                     Color32::from_rgb(38, 255, 39),
                                                 );
                                                 let install_btn = egui::Button::new(
@@ -103,7 +103,7 @@ impl FiveKdApp {
                                                         .color(Color32::BLACK),
                                                 )
                                                 .fill(ACCENT_GREEN)
-                                                .stroke(Stroke::new(1.0, ACCENT_GREEN))
+                                                .stroke(Stroke::new(1.0_f32, ACCENT_GREEN))
                                                 .rounding(Rounding::same(7.0))
                                                 .min_size(Vec2::new(132.0, 30.0));
                                                 ui.add(install_btn).clicked()
@@ -297,7 +297,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(BG_SURFACE)
                     .rounding(Rounding::same(RADIUS_CARD))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -322,7 +322,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(BG_SURFACE)
                     .rounding(Rounding::same(RADIUS_CARD))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -349,7 +349,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(BG_SURFACE)
                     .rounding(Rounding::same(RADIUS_CARD))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::same(16.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());

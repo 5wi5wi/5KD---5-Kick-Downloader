@@ -21,7 +21,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(BG_CANVAS)
                     .inner_margin(egui::Margin::symmetric(14.0, 18.0))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
                 // Header Brand Block (single source of branding — no redundant top bar)
@@ -150,13 +150,13 @@ impl FiveKdApp {
                         ui.painter().vline(
                             btn_res.response.rect.left(),
                             btn_res.response.rect.y_range(),
-                            Stroke::new(2.5, ACCENT_GREEN),
+                            Stroke::new(2.5_f32, ACCENT_GREEN),
                         );
                     } else if interact.hovered() {
                         ui.painter().vline(
                             btn_res.response.rect.left(),
                             btn_res.response.rect.y_range(),
-                            Stroke::new(2.0, BORDER_HOVER),
+                            Stroke::new(2.0_f32, BORDER_HOVER),
                         );
                     }
 
@@ -173,7 +173,7 @@ impl FiveKdApp {
                     egui::Frame::none()
                         .fill(BG_SURFACE)
                         .rounding(Rounding::same(8.0))
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -194,7 +194,7 @@ impl FiveKdApp {
                                                 }),
                                         )
                                         .fill(BG_ELEVATED)
-                                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                         .rounding(Rounding::same(5.0))
                                         .min_size(Vec2::new(24.0, 22.0));
 
@@ -225,7 +225,7 @@ impl FiveKdApp {
                                                 }),
                                         )
                                         .fill(BG_ELEVATED)
-                                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                         .rounding(Rounding::same(5.0))
                                         .min_size(Vec2::new(24.0, 22.0));
 
@@ -255,7 +255,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(ACCENT_TINT)
                     .rounding(Rounding::same(RADIUS_CARD))
-                    .stroke(Stroke::new(1.0, ACCENT_GREEN))
+                    .stroke(Stroke::new(1.0_f32, ACCENT_GREEN))
                     .inner_margin(egui::Margin::symmetric(14.0, 9.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -291,7 +291,7 @@ impl FiveKdApp {
                                             .color(Color32::BLACK),
                                     )
                                     .fill(ACCENT_GREEN)
-                                    .stroke(Stroke::new(1.0, ACCENT_GREEN))
+                                    .stroke(Stroke::new(1.0_f32, ACCENT_GREEN))
                                     .rounding(Rounding::same(7.0))
                                     .min_size(Vec2::new(124.0, 28.0));
                                     if ui.add(upd_btn).clicked() {

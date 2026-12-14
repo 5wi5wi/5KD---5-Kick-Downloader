@@ -130,7 +130,7 @@ jobs:
 
       - name: Build release binary
         if: matrix.platform_type == 'rust'
-        run: cargo build --release --locked --target ${{ matrix.target }} || cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --bin 5KD --target ${{ matrix.target }} || cargo build --release --bin 5KD --target ${{ matrix.target }}
 
       - name: Compile Windows Setup Wizard Installer (Inno Setup)
         if: matrix.platform_type == 'rust' && runner.os == 'Windows'

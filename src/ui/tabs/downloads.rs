@@ -24,7 +24,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(BG_SURFACE)
                     .rounding(Rounding::same(RADIUS_CARD))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -45,7 +45,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(BG_SURFACE)
                     .rounding(Rounding::same(RADIUS_CARD))
-                    .stroke(Stroke::new(1.0, ACCENT_GREEN))
+                    .stroke(Stroke::new(1.0_f32, ACCENT_GREEN))
                     .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -72,7 +72,7 @@ impl FiveKdApp {
                 egui::Frame::none()
                     .fill(BG_SURFACE)
                     .rounding(Rounding::same(RADIUS_CARD))
-                    .stroke(Stroke::new(1.0, STATUS_FAILED))
+                    .stroke(Stroke::new(1.0_f32, STATUS_FAILED))
                     .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -130,7 +130,7 @@ impl FiveKdApp {
         egui::Frame::none()
             .fill(BG_SURFACE)
             .rounding(Rounding::same(RADIUS_CARD))
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .inner_margin(egui::Margin::symmetric(14.0, 10.0))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -195,10 +195,10 @@ impl FiveKdApp {
                                 w.hovered.bg_fill = Color32::from_rgb(38, 255, 39);
                                 w.hovered.weak_bg_fill = Color32::from_rgb(38, 255, 39);
                                 w.hovered.bg_stroke =
-                                    Stroke::new(1.0, Color32::from_rgb(38, 255, 39));
+                                    Stroke::new(1.0_f32, Color32::from_rgb(38, 255, 39));
                                 w.active.bg_fill = Color32::from_rgb(0, 200, 1);
                                 w.active.weak_bg_fill = Color32::from_rgb(0, 200, 1);
-                                w.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0, 200, 1));
+                                w.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0, 200, 1));
                             }
                             let dl_btn = egui::Button::new(
                                 RichText::new(if can_download {
@@ -220,7 +220,7 @@ impl FiveKdApp {
                                 BG_ELEVATED
                             })
                             .stroke(Stroke::new(
-                                if can_download { 1.5 } else { 1.0 },
+                                if can_download { 1.5 } else { 1.0_f32 },
                                 if can_download {
                                     Color32::from_rgb(130, 255, 131)
                                 } else {
@@ -242,7 +242,7 @@ impl FiveKdApp {
                                     resp.rect.expand(2.0),
                                     Rounding::same(10.0),
                                     Stroke::new(
-                                        1.5,
+                                        1.5_f32,
                                         Color32::from_rgba_unmultiplied(0, 231, 1, 70),
                                     ),
                                 );
@@ -269,7 +269,7 @@ impl FiveKdApp {
                 ui.painter().hline(
                     sep1.x_range(),
                     sep1.center().y,
-                    Stroke::new(1.0, BORDER_SUBTLE),
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
                 );
                 ui.add_space(8.0);
 
@@ -344,7 +344,7 @@ impl FiveKdApp {
                                 )
                                 .fill(if is_sel { ACCENT_TINT } else { BG_SURFACE })
                                 .stroke(if is_sel {
-                                    Stroke::new(1.0, ACCENT_GREEN)
+                                    Stroke::new(1.0_f32, ACCENT_GREEN)
                                 } else {
                                     Stroke::NONE
                                 })
@@ -374,7 +374,7 @@ impl FiveKdApp {
                         )
                         .fill(if selected { ACCENT_TINT } else { BG_ELEVATED })
                         .stroke(Stroke::new(
-                            1.0,
+                            1.0_f32,
                             if selected {
                                 ACCENT_GREEN
                             } else {
@@ -399,7 +399,7 @@ impl FiveKdApp {
                 ui.painter().hline(
                     sep2.x_range(),
                     sep2.center().y,
-                    Stroke::new(1.0, BORDER_SUBTLE),
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
                 );
                 ui.add_space(8.0);
 
@@ -559,7 +559,7 @@ impl FiveKdApp {
                     egui::Frame::none()
                         .fill(BG_SURFACE)
                         .rounding(Rounding::same(RADIUS_CARD))
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .inner_margin(egui::Margin::symmetric(16.0, 14.0))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -567,7 +567,7 @@ impl FiveKdApp {
                                 egui::Frame::none()
                                     .fill(BG_ELEVATED)
                                     .rounding(Rounding::same(7.0))
-                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                     .inner_margin(egui::Margin::same(8.0))
                                     .show(ui, |ui| {
                                         draw_nav_icon(
@@ -614,7 +614,7 @@ impl FiveKdApp {
                         egui::Frame::none()
                             .fill(BG_SURFACE)
                             .rounding(Rounding::same(RADIUS_CARD))
-                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .inner_margin(egui::Margin::same(14.0))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
@@ -762,7 +762,7 @@ impl FiveKdApp {
                     egui::Frame::none()
                         .fill(BG_SURFACE)
                         .rounding(Rounding::same(RADIUS_CARD))
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .inner_margin(egui::Margin::symmetric(16.0, 14.0))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -770,7 +770,7 @@ impl FiveKdApp {
                                 egui::Frame::none()
                                     .fill(BG_ELEVATED)
                                     .rounding(Rounding::same(7.0))
-                                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                     .inner_margin(egui::Margin::same(8.0))
                                     .show(ui, |ui| {
                                         draw_nav_icon(ui, Tab::Completed, 16.0, TEXT_MUTED);
