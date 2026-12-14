@@ -18,13 +18,13 @@ path = "src/main.rs"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "gzip", "deflate"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = "0.29"
 egui = "0.29"
 rfd = "0.15"
 arboard = "3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
@@ -38,4 +38,3 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "unwind"
-

@@ -8,7 +8,7 @@ use std::io::Write;
 #[cfg(windows)]
 use std::path::PathBuf;
 
-// Normalized polyline matching the in-app geometric brand mark in src/main.rs (`draw_brand_mark`)
+// Normalized polyline matching the in-app geometric brand mark in src/ui/widgets.rs (`draw_brand_mark`)
 #[cfg(windows)]
 const BRAND_5_PTS: [(f32, f32); 8] = [
     (0.69, 0.27),
@@ -247,6 +247,7 @@ fn detect_installer_asset() -> String {
         ("windows", _) => "5KD-windows-x86_64-setup.exe".to_string(),
         ("macos", "aarch64") => "5KD-macos-arm64.tar.gz".to_string(),
         ("macos", _) => "5KD-macos-x86_64.tar.gz".to_string(),
+        ("android", _) => "5KD-android-universal.apk".to_string(),
         _ => "5KD-linux-x86_64.tar.gz".to_string(),
     }
 }
@@ -282,6 +283,8 @@ fn main() {
             println!("cargo:rustc-link-arg-bins={}", resource_lib.display());
         }
         if let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") {
+            // installer.iss defaults MyIconFile to target\app_icon.ico (override with
+            // /DMyIconFile=...); this copy exists only for that installer step.
             let target_dir = PathBuf::from(manifest_dir).join("target");
             let _ = std::fs::create_dir_all(&target_dir);
             if let Ok(mut target_ico) = File::create(target_dir.join("app_icon.ico")) {

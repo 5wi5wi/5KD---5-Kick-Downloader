@@ -312,6 +312,13 @@ jobs:
           if [ -n "$APKSIGNER" ]; then
             "$APKSIGNER" verify --print-certs "dist/5KD-android-universal.apk"
           fi
+          UNZIP_LIST="$(unzip -l "dist/5KD-android-universal.apk")"
+          for ABI in arm64-v8a x86_64; do
+            if ! grep -q "lib/$ABI/libfive_kd.so" <<< "$UNZIP_LIST"; then
+              echo "Error: APK is missing lib/$ABI/libfive_kd.so (JNI build incomplete)"
+              exit 1
+            fi
+          done
           ls -lh "dist/5KD-android-universal.apk"
 
       - name: Upload platform artifacts

@@ -19,7 +19,13 @@ set "ISCC_PATH=C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 if exist "%ISCC_PATH%" (
     echo.
     echo Compiling Windows Setup Wizard Installer...
-    "%ISCC_PATH%" "installer.iss" "/DMySourceExe=target\release\5KD.exe" "/DMyOutputDir=dist" "/DMyOutputBaseFilename=5KD-windows-x86_64-setup"
+    "%ISCC_PATH%" "installer.iss" "/DMySourceExe=target\release\5KD.exe" "/DMyIconFile=target\app_icon.ico" "/DMyOutputDir=dist" "/DMyOutputBaseFilename=5KD-windows-x86_64-setup"
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] Inno Setup compilation failed. Check the ISCC output above.
+        pause
+        exit /b 1
+    )
     echo.
     echo ========================================================
     echo   SUCCESS! Windows Setup Wizard Installer created at:
