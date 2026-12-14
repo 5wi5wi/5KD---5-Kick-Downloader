@@ -30,7 +30,7 @@ set "GRADLE_TASK=assembleDebug"
 if /i "%~1"=="release" set "GRADLE_TASK=assembleRelease"
 
 echo [1/2] Building Rust JNI libraries (arm64-v8a, x86_64) with NDK %ANDROID_NDK_HOME%...
-cargo ndk -p 26 -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --lib
+cargo ndk --platform 26 -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --lib
 if errorlevel 1 exit /b 1
 
 echo [2/2] Building Android APK (%GRADLE_TASK%)...
