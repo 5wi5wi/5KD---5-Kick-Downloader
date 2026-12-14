@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -97,15 +98,49 @@ pub fn save_session(state: &SessionState) -> Result<(), String> {
         .map_err(|e| format!("Could not serialize session state: {}", e))?;
     let temp = path.with_extension("json.tmp");
     fs::write(&temp, bytes).map_err(|e| format!("Could not write session state: {}", e))?;
-    fs::rename(&temp, &path).map_err(|e| format!("Could not commit session state: {}", e))
+    rename_with_retry(&temp, &path).map_err(|e| format!("Could not commit session state: {}", e))
+}
+
+/// `fs::rename` with a short retry loop. Windows antivirus/indexers can briefly hold
+/// the freshly written temp file, which shows up as a transient access-denied.
+pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5u64 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_err = Some(error);
+                std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+/// True when `file_name` is one of yt-dlp's temp sidecars for `final_output`.
+///
+/// yt-dlp writes `<name>.part` / `<name>.ytdl` for a single stream, but split streams
+/// (video+audio fragments) land next to it as `<stem>.f<id>.<ext>.part` / `.ytdl`,
+/// where `<stem>` is the final output without its container extension.
+pub fn is_partial_sidecar(final_output: &Path, file_name: &str) -> bool {
+    if !(file_name.contains(".part") || file_name.contains(".ytdl")) {
+        return false;
+    }
+    let Some(name) = final_output.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if file_name.starts_with(name) {
+        return true;
+    }
+    let Some(stem) = final_output.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
+    };
+    file_name.starts_with(stem) && file_name.as_bytes().get(stem.len()) == Some(&b'.')
 }
 
 /// Delete yt-dlp's sidecar files and the final output only when partial data exists.
 pub fn cleanup_partial_output(final_output: &Path) {
     let Some(parent) = final_output.parent() else {
-        return;
-    };
-    let Some(name) = final_output.file_name().and_then(|name| name.to_str()) else {
         return;
     };
     let Ok(entries) = fs::read_dir(parent) else {
@@ -117,10 +152,7 @@ pub fn cleanup_partial_output(final_output: &Path) {
         let Some(file_name) = file_name.to_str() else {
             continue;
         };
-        if file_name.starts_with(name)
-            && (file_name.contains(".part") || file_name.contains(".ytdl"))
-            && fs::remove_file(entry.path()).is_ok()
-        {
+        if is_partial_sidecar(final_output, file_name) && fs::remove_file(entry.path()).is_ok() {
             removed_partial = true;
         }
     }
@@ -208,5 +240,45 @@ mod tests {
         assert!(!dir.join("vod.mkv.ytdl").exists());
         assert!(dir.join("other.mkv.part").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_removes_split_stream_fragments() {
+        let dir = std::env::temp_dir().join(format!(
+            "5kd_split_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let output = dir.join("vod.mkv");
+        fs::write(&output, b"merged").expect("write final");
+        fs::write(dir.join("vod.mkv.f137.mp4.part"), b"video").expect("write prefixed part");
+        fs::write(dir.join("vod.f140.m4a.part"), b"audio").expect("write stem part");
+        fs::write(dir.join("vod.f137.mp4.ytdl"), b"meta").expect("write stem ytdl");
+        fs::write(dir.join("vod2.f137.mp4.part"), b"keep").expect("write sibling");
+
+        cleanup_partial_output(&output);
+
+        assert!(!output.exists());
+        assert!(!dir.join("vod.mkv.f137.mp4.part").exists());
+        assert!(!dir.join("vod.f140.m4a.part").exists());
+        assert!(!dir.join("vod.f137.mp4.ytdl").exists());
+        assert!(dir.join("vod2.f137.mp4.part").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_sidecar_matching_ignores_unrelated_files() {
+        let output = Path::new("/tmp/vod.mkv");
+        assert!(is_partial_sidecar(output, "vod.mkv.part"));
+        assert!(is_partial_sidecar(output, "vod.mkv.ytdl"));
+        assert!(is_partial_sidecar(output, "vod.f137.mp4.part"));
+        assert!(is_partial_sidecar(output, "vod.f140.m4a.ytdl"));
+        assert!(!is_partial_sidecar(output, "vod2.f137.mp4.part"));
+        assert!(!is_partial_sidecar(output, "other.mkv.part"));
+        assert!(!is_partial_sidecar(output, "vod.mkv"));
     }
 }

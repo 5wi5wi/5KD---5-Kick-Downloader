@@ -142,9 +142,11 @@ jobs:
             choco install innosetup -y --no-progress
           }
           $srcExe = "target\${{ matrix.target }}\release\${{ matrix.bin_name }}"
+          $srcIcon = "target\app_icon.ico"
           & $iscc "installer.iss" `
             "/DMyAppVersion=$env:FIVEKD_RELEASE_TAG" `
             "/DMySourceExe=$srcExe" `
+            "/DMyIconFile=$srcIcon" `
             "/DMyOutputDir=dist" `
             "/DMyOutputBaseFilename=${{ matrix.setup_base }}" `
             "/DMyArchMode=${{ matrix.iss_arch }}"
@@ -179,7 +181,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android SDK Platform 35 & Build Tools
+      - name: Install Android SDK Platform 36 & Build Tools
         if: matrix.platform_type == 'android'
         shell: bash
         run: |
@@ -193,6 +195,44 @@ jobs:
           fi
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Install Android NDK
+        if: matrix.platform_type == 'android'
+        shell: bash
+        run: |
+          NDK_VERSION="27.3.13750724"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager not found under $SDK_ROOT"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          if [ ! -d "$SDK_ROOT/ndk/$NDK_VERSION" ]; then
+            "$SDKMANAGER" "ndk;$NDK_VERSION"
+          fi
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up Rust with Android targets
+        if: matrix.platform_type == 'android'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Cargo registry and target (Android)
+        if: matrix.platform_type == 'android'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-ndk
+
+      - name: Install cargo-ndk
+        if: matrix.platform_type == 'android'
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Rust JNI libraries (arm64-v8a, x86_64)
+        if: matrix.platform_type == 'android'
+        run: cargo ndk -p 26 -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release --lib
 
       - name: Set up Gradle
         if: matrix.platform_type == 'android'
@@ -247,7 +287,11 @@ jobs:
       - name: Compile Release APK (.apk)
         if: matrix.platform_type == 'android'
         working-directory: android
-        run: gradle assembleRelease --no-daemon -PappVersion="${FIVEKD_RELEASE_TAG%v}"
+        run: |
+          APP_VERSION="${FIVEKD_RELEASE_TAG}"
+          while [[ "${APP_VERSION:0:1}" == [vV] ]]; do APP_VERSION="${APP_VERSION:1}"; done
+          while [[ "${APP_VERSION: -1}" == [vV] ]]; do APP_VERSION="${APP_VERSION%?}"; done
+          gradle assembleRelease --no-daemon -PappVersion="$APP_VERSION"
 
       - name: Package & Verify Signed Release APK
         if: matrix.platform_type == 'android'
@@ -346,7 +390,7 @@ jobs:
             | **Android** | Universal (Android 8.0+) | `5KD-android-universal.apk` |
 
             ## What's Changed
-            - feat/android-app: add native Kotlin + Jetpack Compose Material 3 Android app with integrated Kick VOD/Clip extractor, 8-thread HLS downloader, native MP4/MKV/TS remuxing, Trim slider, Share Sheet receiver, Foreground Service, and SHA-256 verified APK updater
+            - feat/android-app: add native Kotlin + Jetpack Compose Material 3 Android app with integrated Kick VOD/Clip extractor, 8-thread HLS downloader, native MP4/MKV/TS remuxing, Trim slider, Share Sheet receiver, Foreground Service, and an update check that opens the GitHub release page in your browser so you can download and install the APK manually
             - feat/ui-console-layout: consolidate Downloads tab controls (URL input, time-slicing, quality/format, output folder) into one cohesive Broadcast Console card
             - feat/ui-polish-a11y: upgrade Active Queue & Recent Downloads empty states, amplify active Download CTA, unify corner-radius tokens, and add AccessKit labels to custom widgets
             - feat/downloads: add native Matroska (.mkv) save option and Retry action for failed downloads

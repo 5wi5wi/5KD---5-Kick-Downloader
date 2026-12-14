@@ -106,6 +106,7 @@ pub fn curl_fetch_text(url: &str) -> Option<String> {
         "Accept: application/json",
         "-A",
         CHROME_UA,
+        "--",
         url,
     ])
     .stdin(Stdio::null())
@@ -132,12 +133,19 @@ pub fn curl_fetch_text(url: &str) -> Option<String> {
     crate::jni_bridge::android_http_fetch_text(url)
 }
 
+/// Why a direct HTTP JSON fetch failed. `NotFound` is definitive (retrying via curl or
+/// third-party proxies cannot succeed); everything else may still work through a fallback.
+enum JsonFetchFailure {
+    NotFound,
+    Retry,
+}
+
 fn fetch_json_via_reqwest(
     client: &reqwest::blocking::Client,
     url: &str,
     label: &str,
     errors: &mut Vec<String>,
-) -> Option<Value> {
+) -> Result<Value, JsonFetchFailure> {
     match client
         .get(url)
         .header("Accept", "application/json")
@@ -145,12 +153,16 @@ fn fetch_json_via_reqwest(
     {
         Ok(resp) => {
             let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                errors.push(format!("{}: HTTP 404", label));
+                return Err(JsonFetchFailure::NotFound);
+            }
             if status.is_success() {
                 match resp.text() {
                     Ok(body) => match serde_json::from_str::<Value>(&body) {
                         Ok(val) => {
                             if is_valid_kick_payload(&val) {
-                                return Some(val);
+                                return Ok(val);
                             }
                             errors.push(format!("{}: API error payload", label));
                         }
@@ -170,22 +182,27 @@ fn fetch_json_via_reqwest(
             errors.push(format!("{}: {}", label, e));
         }
     }
-    None
+    Err(JsonFetchFailure::Retry)
 }
 
 /// Fetches JSON from Kick's API: tries direct reqwest first, then direct curl, and only
 /// falls back to third-party CORS proxies as a last resort.
 /// Returns `(payload, used_proxy)`.
-fn get_kick_json(
+pub(crate) fn get_kick_json(
     client: &reqwest::blocking::Client,
     target_url: &str,
     tx: Option<&Sender<WorkerEvent>>,
 ) -> Result<(Value, bool), String> {
     let mut errors: Vec<String> = Vec::with_capacity(4);
 
-    // 1. Direct HTTPS call via reqwest (preferred — no third-party disclosure)
-    if let Some(val) = fetch_json_via_reqwest(client, target_url, "direct", &mut errors) {
-        return Ok((val, false));
+    // 1. Direct HTTPS call via reqwest (preferred — no third-party disclosure).
+    // A definitive 404 stops here: curl and the CORS proxies would only repeat it.
+    match fetch_json_via_reqwest(client, target_url, "direct", &mut errors) {
+        Ok(val) => return Ok((val, false)),
+        Err(JsonFetchFailure::NotFound) => {
+            return Err(format!("HTTP 404 Not Found ({})", target_url));
+        }
+        Err(JsonFetchFailure::Retry) => {}
     }
 
     // 2. Direct HTTPS call via native curl (handles Cloudflare/TLS edge filtering directly)
@@ -210,7 +227,7 @@ fn get_kick_json(
     ];
 
     for (label, candidate) in &proxy_candidates {
-        if let Some(val) = fetch_json_via_reqwest(client, candidate, label, &mut errors) {
+        if let Ok(val) = fetch_json_via_reqwest(client, candidate, label, &mut errors) {
             if let Some(sender) = tx {
                 let _ = sender.send(WorkerEvent::Log(format!(
                     "[extractor] Direct Kick API blocked; used fallback proxy ({})",
@@ -447,7 +464,10 @@ fn get_cached_prefixes(
             }
         }
     }
-    let _ = CACHED_PREFIXES.set(parsed);
+    // Only cache a non-empty list; a transient bad response must not poison every later VOD.
+    if !parsed.is_empty() {
+        let _ = CACHED_PREFIXES.set(parsed);
+    }
     Ok(CACHED_PREFIXES.get().map(|v| v.as_slice()).unwrap_or(&[]))
 }
 
@@ -667,7 +687,8 @@ pub fn parse_kick_url(raw_url: &str) -> ParsedKickUrl<'_> {
         clip_id = after.split(&['&', '#'][..]).next().unwrap_or("");
     }
 
-    if let Some(idx) = trimmed.find("kick.com/") {
+    // Match the host case-insensitively while slicing the original string so IDs keep their case.
+    if let Some(idx) = lower_trimmed.find("kick.com/") {
         let rest = &trimmed[idx + "kick.com/".len()..];
         let mut parts = rest.split('/');
         if let Some(p0) = parts.next() {
@@ -710,6 +731,11 @@ pub fn parse_kick_url(raw_url: &str) -> ParsedKickUrl<'_> {
     }
 }
 
+/// Kick v1/v2 payloads report VOD `duration` in milliseconds.
+fn kick_duration_secs(duration: Option<&Value>) -> u64 {
+    duration.and_then(|d| d.as_u64()).unwrap_or(0) / 1000
+}
+
 #[cfg(target_os = "android")]
 fn ytdlp_extract_kick_fallback(
     _raw_url: &str,
@@ -731,6 +757,7 @@ fn ytdlp_extract_kick_fallback(
         "--dump-single-json",
         "--no-warnings",
         "--no-playlist",
+        "--",
         raw_url,
     ])
     .stdin(Stdio::null())
@@ -1125,16 +1152,10 @@ pub fn extract_kick_vod(
         .map(str::to_string)
         .unwrap_or_else(|| format!("{} - {}", channel_slug, uuid));
 
-    let duration_ms = ls
-        .and_then(|l| l.get("duration"))
-        .or_else(|| vod.get("duration"))
-        .and_then(|d| d.as_u64())
-        .unwrap_or(0);
-    let total_secs = if duration_ms > 100_000 {
-        duration_ms / 1000
-    } else {
-        duration_ms
-    };
+    let total_secs = kick_duration_secs(
+        ls.and_then(|l| l.get("duration"))
+            .or_else(|| vod.get("duration")),
+    );
     let duration_formatted = if total_secs > 0 {
         format!(
             "{:02}:{:02}:{:02}",
@@ -1352,6 +1373,7 @@ pub fn extract_kick_vod(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::fs;
     use std::sync::mpsc::channel;
 
@@ -1497,6 +1519,33 @@ mod tests {
             parse_kick_url("https://example.com/unrelated"),
             ParsedKickUrl::Unknown
         );
+    }
+
+    #[test]
+    fn parse_kick_url_accepts_capitalized_host_and_keeps_id_case() {
+        assert_eq!(
+            parse_kick_url("https://Kick.com/XQC/videos/01932456-789A-7BCD-EF01-23456789ABCD"),
+            ParsedKickUrl::Vod {
+                user: "XQC",
+                uuid: "01932456-789A-7BCD-EF01-23456789ABCD",
+            }
+        );
+        assert_eq!(
+            parse_kick_url("HTTPS://KICK.COM/XQC/clips/clip_01JABCDEF123456"),
+            ParsedKickUrl::Clip {
+                user: "XQC",
+                clip_id: "clip_01JABCDEF123456",
+            }
+        );
+    }
+
+    #[test]
+    fn kick_duration_under_100_seconds_is_not_scaled() {
+        let short = json!({ "duration": 42_000 });
+        assert_eq!(kick_duration_secs(short.get("duration")), 42);
+        let long = json!({ "duration": 5_400_000 });
+        assert_eq!(kick_duration_secs(long.get("duration")), 5_400);
+        assert_eq!(kick_duration_secs(None), 0);
     }
 
     #[test]

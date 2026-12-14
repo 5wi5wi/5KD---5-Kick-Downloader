@@ -560,7 +560,7 @@ private fun TrimSeekSection(
                             }
                         )
                     }
-                    .pointerInput(dur) {
+                    .pointerInput(dur, totalWidthPx) {
                         detectTapGestures { offset ->
                             val (curS, curE) = latestBounds.value
                             val sx = secsToX(curS)
@@ -578,7 +578,7 @@ private fun TrimSeekSection(
                             }
                         }
                     }
-                    .pointerInput(dur) {
+                    .pointerInput(dur, totalWidthPx) {
                         detectDragGestures(
                             onDragStart = { offset ->
                                 val (curS, curE) = latestBounds.value

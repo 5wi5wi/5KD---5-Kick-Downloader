@@ -6,10 +6,18 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::config::config_file_path;
+use crate::integrity::{
+    constant_time_eq_hex, is_allowed_github_api_url, is_allowed_github_download_url,
+    is_valid_sha256_hex, parse_sha256_manifest, sha256_file,
+};
 
 const FFMPEG_RELEASE_TAG: &str = "b6.1.1";
+const FFMPEG_STATIC_REPO: &str = "eugeneware/ffmpeg-static";
+const YTDLP_CHECKSUM_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 
 /// External command-line tools managed by the app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +65,14 @@ impl Tool {
             ),
         };
         Some(base)
+    }
+
+    /// Version flag the tool actually accepts; `ffmpeg`/`ffprobe` reject `--version`.
+    pub fn version_arg(self) -> &'static str {
+        match self {
+            Tool::YtDlp => "--version",
+            Tool::Ffmpeg | Tool::Ffprobe => "-version",
+        }
     }
 }
 
@@ -189,6 +205,32 @@ fn asset_name(tool: Tool, os: &str, arch: &str) -> Option<&'static str> {
     }
 }
 
+/// Verified SHA-256 digests from `eugeneware/ffmpeg-static` release `b6.1.1`.
+/// Pinned so installs never depend on the rate-limited GitHub API.
+fn pinned_ffmpeg_sha256(asset: &str) -> Option<&'static str> {
+    Some(match asset {
+        "ffmpeg-win32-x64" => "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00",
+        "ffmpeg-darwin-arm64" => "a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584",
+        "ffmpeg-darwin-x64" => "ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894",
+        "ffmpeg-linux-arm64" => "6bb182d0d75d23028db82e9e4f723ca69b853d055698486e6984ddb2c06fb8ce",
+        "ffmpeg-linux-x64" => "e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99",
+        "ffprobe-win32-x64" => "3a7e2dc003dc2cd1472827e4c7c4f056ae1ae0ae7c5bbc580c99b49827351ba4",
+        "ffprobe-darwin-arm64" => {
+            "bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64"
+        }
+        "ffprobe-darwin-x64" => {
+            "fa3add0ce901f7241abe0dfc0155d958fc834aca3f8ce61f87cc712ae669c1e0"
+        }
+        "ffprobe-linux-arm64" => {
+            "d17ae9b4c297d48e2521ba14e417bb0537c6ff77c584cdbcd6bb0d8d0307a2e8"
+        }
+        "ffprobe-linux-x64" => {
+            "4f231a1960d83e403d08f7971e271707bec278a9ae18e21b8b5b03186668450d"
+        }
+        _ => return None,
+    })
+}
+
 /// Resolve every tool, downloading any missing ones into the managed folder.
 /// Returns whether any managed binary was used.
 pub fn bootstrap_tools(mut emit: impl FnMut(BootstrapEvent)) -> Result<bool, String> {
@@ -246,6 +288,9 @@ fn install_tool(
     let url = tool
         .download_url()
         .ok_or_else(|| format!("No managed download available for {} on this platform", tool.name()))?;
+    if !is_allowed_github_download_url(&url) {
+        return Err(format!("Refused untrusted download URL for {}", tool.name()));
+    }
     let target = bin_dir.join(tool.file_name());
     let temp = bin_dir.join(format!("{}.download", tool.file_name()));
 
@@ -261,6 +306,7 @@ fn install_tool(
         .timeout(Duration::from_secs(15 * 60))
         .build()
         .map_err(|e| format!("Cannot create download client: {}", e))?;
+    let expected_sha256 = fetch_expected_sha256(&client, tool)?;
     let mut resp = client
         .get(&url)
         .send()
@@ -316,6 +362,14 @@ fn install_tool(
     emit(BootstrapEvent::Phase(BootstrapPhase::Installing {
         tool,
         progress: 1.0,
+        status: "Verifying checksum...".to_string(),
+    }));
+    verify_downloaded_sha256(&temp, &expected_sha256)
+        .map_err(|e| format!("{} failed checksum verification: {}", tool.name(), e))?;
+
+    emit(BootstrapEvent::Phase(BootstrapPhase::Installing {
+        tool,
+        progress: 1.0,
         status: "Verifying...".to_string(),
     }));
 
@@ -326,7 +380,7 @@ fn install_tool(
             .map_err(|e| format!("Cannot mark {} executable: {}", tool.name(), e))?;
     }
 
-    if let Err(error) = verify_tool(&temp) {
+    if let Err(error) = verify_tool(tool, &temp) {
         let _ = fs::remove_file(&temp);
         return Err(format!("{} failed verification: {}", tool.name(), error));
     }
@@ -345,16 +399,97 @@ fn install_tool(
     Ok(())
 }
 
-fn verify_tool(path: &Path) -> Result<(), String> {
-    let output = Command::new(path)
-        .arg("--version")
-        .output()
-        .map_err(|e| e.to_string())?;
+fn verify_tool(tool: Tool, path: &Path) -> Result<(), String> {
+    let mut command = Command::new(path);
+    command.arg(tool.version_arg());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::process::CREATE_NO_WINDOW);
+    }
+    let output = command.output().map_err(|e| e.to_string())?;
     if !output.status.success() {
         return Err(format!("exited with {}", output.status));
     }
     if output.stdout.is_empty() && output.stderr.is_empty() {
         return Err("produced no version output".to_string());
+    }
+    Ok(())
+}
+
+/// Fetches the expected SHA-256 for the tool's release asset from its pinned source.
+fn fetch_expected_sha256(
+    client: &reqwest::blocking::Client,
+    tool: Tool,
+) -> Result<String, String> {
+    let asset = asset_name(tool, env::consts::OS, env::consts::ARCH)
+        .ok_or_else(|| format!("No checksum source for {} on this platform", tool.name()))?;
+
+    match tool {
+        Tool::YtDlp => {
+            if !is_allowed_github_download_url(YTDLP_CHECKSUM_URL) {
+                return Err("Refused untrusted yt-dlp checksum URL".to_string());
+            }
+            let text = client
+                .get(YTDLP_CHECKSUM_URL)
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.text())
+                .map_err(|e| format!("Cannot download yt-dlp SHA2-256SUMS: {}", e))?;
+            parse_sha256_manifest(&text, asset)
+                .ok_or_else(|| format!("SHA2-256SUMS has no entry for {}", asset))
+        }
+        Tool::Ffmpeg | Tool::Ffprobe => {
+            if let Some(pinned) = pinned_ffmpeg_sha256(asset) {
+                return Ok(pinned.to_string());
+            }
+            let api_url = format!(
+                "https://api.github.com/repos/{}/releases/tags/{}",
+                FFMPEG_STATIC_REPO, FFMPEG_RELEASE_TAG
+            );
+            if !is_allowed_github_api_url(&api_url) {
+                return Err("Refused untrusted ffmpeg checksum URL".to_string());
+            }
+            let release: Value = client
+                .get(&api_url)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.json())
+                .map_err(|e| format!("Cannot download ffmpeg release checksums: {}", e))?;
+            release
+                .get("assets")
+                .and_then(Value::as_array)
+                .and_then(|assets| {
+                    assets
+                        .iter()
+                        .find(|a| a.get("name").and_then(Value::as_str) == Some(asset))
+                })
+                .and_then(|a| a.get("digest"))
+                .and_then(Value::as_str)
+                .and_then(|digest| {
+                    digest
+                        .strip_prefix("sha256:")
+                        .or_else(|| digest.strip_prefix("SHA256:"))
+                })
+                .filter(|hex| is_valid_sha256_hex(hex))
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| format!("Release checksum missing for {}", asset))
+        }
+    }
+}
+
+/// Rejects a downloaded artifact whose digest differs from the release manifest, deleting it.
+fn verify_downloaded_sha256(path: &Path, expected: &str) -> Result<(), String> {
+    let actual =
+        sha256_file(path).map_err(|e| format!("Cannot hash '{}': {}", path.display(), e))?;
+    if !constant_time_eq_hex(&actual, expected) {
+        let _ = fs::remove_file(path);
+        return Err(format!(
+            "SHA-256 mismatch (expected {}, got {})",
+            expected.to_ascii_lowercase(),
+            actual
+        ));
     }
     Ok(())
 }
@@ -441,5 +576,62 @@ mod tests {
             || url.ends_with("ffmpeg-darwin-x64")
             || url.ends_with("ffmpeg-linux-x64")
             || url.ends_with("ffmpeg-linux-arm64"));
+    }
+
+    #[test]
+    fn version_arg_matches_each_tool_cli() {
+        assert_eq!(Tool::YtDlp.version_arg(), "--version");
+        assert_eq!(Tool::Ffmpeg.version_arg(), "-version");
+        assert_eq!(Tool::Ffprobe.version_arg(), "-version");
+    }
+
+    #[test]
+    fn downloaded_sha256_mismatch_is_rejected_and_deleted() {
+        let dir = temp_dir("sha_mismatch");
+        let file = dir.join("yt-dlp.exe.download");
+        fs::write(&file, b"tampered payload").expect("write payload");
+        let wrong = "0".repeat(64);
+
+        let error = verify_downloaded_sha256(&file, &wrong).expect_err("must reject mismatch");
+
+        assert!(error.contains("SHA-256 mismatch"), "unexpected error: {error}");
+        assert!(!file.exists(), "mismatched download must be deleted");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downloaded_sha256_match_is_accepted() {
+        let dir = temp_dir("sha_match");
+        let file = dir.join("yt-dlp.exe.download");
+        fs::write(&file, b"clean payload").expect("write payload");
+        let expected = sha256_file(&file).expect("hash payload");
+
+        verify_downloaded_sha256(&file, &expected).expect("matching digest accepted");
+
+        assert!(file.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_ffmpeg_digests_cover_every_desktop_asset() {
+        let targets = [
+            ("windows", "x86_64"),
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("linux", "aarch64"),
+            ("linux", "x86_64"),
+        ];
+
+        for tool in [Tool::Ffmpeg, Tool::Ffprobe] {
+            for (os, arch) in targets {
+                let asset = asset_name(tool, os, arch).expect("desktop asset");
+                let digest = pinned_ffmpeg_sha256(asset)
+                    .unwrap_or_else(|| panic!("missing pinned digest for {asset}"));
+                assert!(is_valid_sha256_hex(digest), "invalid digest for {asset}");
+                assert_eq!(digest, digest.to_ascii_lowercase());
+            }
+        }
+
+        assert_eq!(pinned_ffmpeg_sha256("ffmpeg-freebsd-x64"), None);
     }
 }

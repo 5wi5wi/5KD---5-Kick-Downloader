@@ -178,6 +178,10 @@ impl FiveKdApp {
     }
 
     pub(crate) fn spawn_seek_frame_fetch(&mut self, target_secs: f64, duration: f64) {
+        if deps::resolve_tool(deps::Tool::Ffmpeg).is_none() {
+            // Seek frames need ffmpeg; leave the trim preview empty until tools are ready.
+            return;
+        }
         let (m3u8_url, preview_stream_url, preview_segments, duration_secs) =
             match &self.preview_state {
                 VodPreviewState::Ready(data) => (
@@ -277,16 +281,15 @@ impl FiveKdApp {
             self.dismiss_vod_preview();
             return;
         }
-        if deps::resolve_all().is_err() {
+        // Kick API + HLS preview extraction needs no external tools; only the ffprobe-backed
+        // duration fallback and seek-frame extraction do, so keep loading either way.
+        let ffprobe_missing = deps::resolve_tool(deps::Tool::Ffprobe).is_none();
+        if ffprobe_missing {
             self.preview_waiting_for_tools = true;
-            self.preview_state = VodPreviewState::Error {
-                url: trimmed,
-                message: "Tools are still downloading. Preview will retry when ready.".to_string(),
-            };
             self.start_dependency_bootstrap();
-            return;
+        } else {
+            self.preview_waiting_for_tools = false;
         }
-        self.preview_waiting_for_tools = false;
         self.preview_request_id = self.preview_request_id.wrapping_add(1);
         let req_id = self.preview_request_id;
         self.pending_preview_url = None;
@@ -311,9 +314,12 @@ impl FiveKdApp {
                         meta.preview_segments = Arc::new(probe.preview_segments);
                     }
                     if meta.duration_secs.is_none() {
-                        let fallback_dur = probe
-                            .duration_secs
-                            .or_else(|| probe_with_ffprobe(&meta.m3u8_url).duration_secs);
+                        let fallback_dur = probe.duration_secs.or_else(|| {
+                            deps::resolve_tool(deps::Tool::Ffprobe)
+                                .is_some()
+                                .then(|| probe_with_ffprobe(&meta.m3u8_url).duration_secs)
+                                .flatten()
+                        });
                         if let Some(d) = fallback_dur {
                             meta.duration_secs = Some(d);
                             meta.duration_formatted = format_secs_hms(d);

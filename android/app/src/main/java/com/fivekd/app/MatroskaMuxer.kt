@@ -14,9 +14,10 @@ import java.nio.ByteBuffer
 /**
  * Remuxes MPEG-TS (plus optional separate HLS audio TS) into Matroska without re-encoding.
  * Android has no bundled ffmpeg, so this writes the EBML subset players need: header, one
- * segment, info, tracks, clusters. No Cues and no Duration: seeking is cluster-scan only.
+ * segment, info, tracks, clusters. Duration is patched in; there are no Cues, so seeking is
+ * cluster-scan only.
  *
- * shortcut: no Cues/Duration in the MKV index, add them when seek quality matters.
+ * shortcut: no Cues in the MKV index, add them when seek quality matters.
  */
 object MatroskaMuxer {
 
@@ -60,7 +61,10 @@ object MatroskaMuxer {
         val sampleRate: Int,
         val channels: Int,
         val frameRate: Float,
-        val nalLengthSize: Int
+        val nalLengthSize: Int,
+        val hevc: Boolean,
+        /** Samples arrive as Annex-B (MPEG-TS) and must be rewritten to length-prefixed. */
+        val annexB: Boolean
     ) {
         var data: ByteArray? = null
             private set
@@ -82,9 +86,10 @@ object MatroskaMuxer {
                 val flags = extractor.sampleFlags
                 val config = (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                 if (size <= buffer.capacity() && !config) {
-                    val bytes = ByteArray(size)
+                    val raw = ByteArray(size)
                     buffer.position(0)
-                    buffer.get(bytes)
+                    buffer.get(raw)
+                    val bytes = if (annexB) annexBToLengthPrefixed(raw) else raw
                     if (!isVideo || hasPicture(bytes)) {
                         data = bytes
                         ptsUs = extractor.sampleTime.coerceAtLeast(0L)
@@ -107,8 +112,13 @@ object MatroskaMuxer {
                     length = (length shl 8) or (data[offset + i].toInt() and 0xFF)
                 }
                 if (length <= 0 || offset + nalLengthSize + length > data.size) return true
-                val nalType = data[offset + nalLengthSize].toInt() and 0x1F
-                if (nalType == 1 || nalType == 5) return true
+                val header = data[offset + nalLengthSize].toInt() and 0xFF
+                if (hevc) {
+                    if (hevcNalType(header) in 0..21) return true
+                } else {
+                    val nalType = header and 0x1F
+                    if (nalType == 1 || nalType == 5) return true
+                }
                 offset += nalLengthSize + length
             }
             return false
@@ -149,6 +159,11 @@ object MatroskaMuxer {
 
             val video = sources.firstOrNull { it.isVideo }
 
+            var segmentSizeOffset = 0L
+            var segmentSize = 0L
+            var durationOffset = 0L
+            var durationMs = 0L
+
             FileOutputStream(mkvFile).use { raw ->
                 val out = CountingStream(BufferedOutputStream(raw, 1 shl 20))
                 val counter = out
@@ -166,13 +181,15 @@ object MatroskaMuxer {
                 out.write(ebml.toByteArray())
 
                 writeId(out, ID_SEGMENT)
-                val segmentSizeOffset = counter.count
+                segmentSizeOffset = counter.count
                 out.write(ByteArray(8) { if (it == 0) 0x01 else 0x00 })
                 val segmentDataStart = counter.count
 
                 val info = ByteArrayOutputStream().apply {
                     element(this, ID_TIMECODE_SCALE, uint(TIMECODE_SCALE_NS))
-                    element(this, 0x4489L, float(0f)) // Duration, patched once the last block is known
+                    // Patched once the last block is known. 8-byte Double: a 32-bit Float
+                    // loses whole milliseconds past ~4.66 hours.
+                    element(this, 0x4489L, doubleBytes(0.0))
                     element(this, ID_MUXING_APP, "5KD".toByteArray())
                     element(this, ID_WRITING_APP, "5KD".toByteArray())
                 }.toByteArray()
@@ -180,7 +197,7 @@ object MatroskaMuxer {
                 writeSize(out, info.size.toLong())
                 val infoStart = counter.count
                 out.write(info)
-                val durationOffset = infoStart + indexOfDuration(info)
+                durationOffset = infoStart + indexOfDuration(info)
 
                 val tracks = ByteArrayOutputStream().apply {
                     sources.forEach { source ->
@@ -283,18 +300,21 @@ object MatroskaMuxer {
                 flushCluster()
                 out.flush()
 
-                val segmentDataEnd = counter.count
-                val segmentSize = segmentDataEnd - segmentDataStart
-                RandomAccessFile(mkvFile, "rw").use { raf ->
-                    raf.seek(segmentSizeOffset)
-                    raf.write(byteArrayOf(0x01) + ByteArray(7) { i ->
-                        ((segmentSize shr ((6 - i) * 8)) and 0xFF).toByte()
-                    })
-                    raf.seek(durationOffset.toLong())
-                    raf.write(ByteBuffer.allocate(4).putFloat((lastEndMs + 40L).toFloat()).array())
-                }
-                log("[muxer] Muxed MKV: ${sources.size} track(s), $segmentSize bytes")
+                segmentSize = counter.count - segmentDataStart
+                durationMs = lastEndMs + 40L
             }
+
+            // Patch only after the FileOutputStream is closed: a RandomAccessFile opened
+            // beside a live BufferedOutputStream races with its unflushed tail.
+            RandomAccessFile(mkvFile, "rw").use { raf ->
+                raf.seek(segmentSizeOffset)
+                raf.write(byteArrayOf(0x01) + ByteArray(7) { i ->
+                    ((segmentSize shr ((6 - i) * 8)) and 0xFF).toByte()
+                })
+                raf.seek(durationOffset)
+                raf.write(doubleBytes(durationMs.toDouble()))
+            }
+            log("[muxer] Muxed MKV: ${sources.size} track(s), $segmentSize bytes")
             true
         } catch (e: Exception) {
             log("[muxer] MKV remux skipped (${e.message}), saving as .ts")
@@ -322,32 +342,46 @@ object MatroskaMuxer {
         mime: String,
         isVideo: Boolean
     ): Source? {
-        val privateData = format.getByteBuffer("csd-0")?.let { buffer ->
-            ByteArray(buffer.remaining()).also { buffer.get(it) }
-        }
+        val csd0 = format.csd("csd-0")
+        val csd1 = format.csd("csd-1")
+        val csd2 = format.csd("csd-2")
         if (isVideo) {
             val width = format.intOr(MediaFormat.KEY_WIDTH, 0)
             val height = format.intOr(MediaFormat.KEY_HEIGHT, 0)
             if (width <= 0 || height <= 0) return null
+            val hevc = mime == "video/hevc"
             val codecId = when (mime) {
                 "video/avc" -> "V_MPEG4/ISO/AVC"
                 "video/hevc" -> "V_MPEGH/ISO/HEVC"
                 else -> return null
             }
-            if (privateData == null) return null
+            // MPEG-TS hands H.264/HEVC out as Annex-B; Matroska wants avcC/hvcC.
+            val annexB = csd0 != null && isAnnexB(csd0)
+            val config = when {
+                annexB && hevc -> hvcCFromAnnexB(csd0, csd1, csd2)
+                annexB -> annexBToAvcC(csd0, csd1, csd2)
+                else -> csd0
+            } ?: return null
             return Source(
                 extractor = extractor,
                 trackIndex = trackIndex,
                 number = number,
                 isVideo = true,
                 codecId = codecId,
-                privateData = privateData,
+                privateData = config,
                 width = width,
                 height = height,
                 sampleRate = 0,
                 channels = 0,
                 frameRate = format.frameRateOrZero(),
-                nalLengthSize = if (privateData.size > 4) (privateData[4].toInt() and 0x03) + 1 else 4
+                // lengthSizeMinusOne lives at hvcC byte 21, avcC byte 4.
+                nalLengthSize = if (hevc) {
+                    if (config.size > 21) (config[21].toInt() and 0x03) + 1 else 4
+                } else {
+                    if (config.size > 4) (config[4].toInt() and 0x03) + 1 else 4
+                },
+                hevc = hevc,
+                annexB = annexB
             )
         }
         val sampleRate = format.intOr(MediaFormat.KEY_SAMPLE_RATE, 48000)
@@ -357,7 +391,7 @@ object MatroskaMuxer {
             "audio/opus" -> "A_OPUS"
             else -> return null
         }
-        val config = privateData ?: if (mime == "audio/mp4a-latm") aacConfig(sampleRate, channels) else null
+        val config = csd0 ?: if (mime == "audio/mp4a-latm") aacConfig(sampleRate, channels) else null
         if (config == null) return null
         return Source(
             extractor = extractor,
@@ -371,8 +405,16 @@ object MatroskaMuxer {
             sampleRate = sampleRate,
             channels = channels,
             frameRate = 0f,
-            nalLengthSize = 0
+            nalLengthSize = 0,
+            hevc = false,
+            annexB = false
         )
+    }
+
+    private fun MediaFormat.csd(name: String): ByteArray? = try {
+        getByteBuffer(name)?.let { buffer -> ByteArray(buffer.remaining()).also { buffer.get(it) } }
+    } catch (_: Exception) {
+        null
     }
 
     private fun MediaFormat.intOr(key: String, fallback: Int): Int =
@@ -453,13 +495,189 @@ object MatroskaMuxer {
 
     private fun writeSize(out: OutputStream, size: Long) = writeVint(out, size)
 
-    private fun indexOfDuration(info: ByteArray): Int {
+    /** Offset of the Duration value: ID 0x4489 followed by size byte 0x88 (8 bytes). */
+    internal fun indexOfDuration(info: ByteArray): Int {
         for (i in 0..info.size - 3) {
-            if (info[i] == 0x44.toByte() && info[i + 1] == 0x89.toByte() && info[i + 2] == 0x84.toByte()) {
+            if (info[i] == 0x44.toByte() && info[i + 1] == 0x89.toByte() && info[i + 2] == 0x88.toByte()) {
                 return i + 3
             }
         }
         return 0
+    }
+
+    /** EBML Float payload for [value]: 8-byte IEEE-754 big-endian Double. */
+    internal fun doubleBytes(value: Double): ByteArray =
+        ByteBuffer.allocate(8).putDouble(value).array()
+
+    /** HEVC NAL unit type: forbidden(1) | type(6) | layer(6) | tid(3). */
+    internal fun hevcNalType(header: Int): Int = (header ushr 1) and 0x3F
+
+    /** True when [data] starts with an Annex-B start code (`00 00 01` / `00 00 00 01`). */
+    internal fun isAnnexB(data: ByteArray): Boolean {
+        if (data.size < 3) return false
+        if (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 1.toByte()) return true
+        return data.size >= 4 && data[0] == 0.toByte() && data[1] == 0.toByte() &&
+            data[2] == 0.toByte() && data[3] == 1.toByte()
+    }
+
+    /** Splits Annex-B data into NAL payloads, dropping start codes and trailing zero padding. */
+    internal fun splitAnnexB(data: ByteArray): List<ByteArray> {
+        val starts = ArrayList<Int>()
+        var i = 0
+        while (i + 2 < data.size) {
+            if (data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte()) {
+                starts.add(i)
+                i += 3
+            } else {
+                i++
+            }
+        }
+        if (starts.isEmpty()) return emptyList()
+        val nals = ArrayList<ByteArray>(starts.size)
+        for ((index, start) in starts.withIndex()) {
+            val begin = start + 3
+            var end = if (index + 1 < starts.size) starts[index + 1] else data.size
+            while (end > begin && data[end - 1] == 0.toByte()) end--
+            if (end > begin) nals.add(data.copyOfRange(begin, end))
+        }
+        return nals
+    }
+
+    /**
+     * Builds an AVCDecoderConfigurationRecord from Annex-B SPS/PPS. csd-1 may hold the PPS
+     * separately; csd-0 may hold both.
+     */
+    internal fun annexBToAvcC(vararg sources: ByteArray?): ByteArray? {
+        val sps = ArrayList<ByteArray>()
+        val pps = ArrayList<ByteArray>()
+        for (source in sources) {
+            if (source == null) continue
+            for (nal in splitAnnexB(source)) {
+                when (nal[0].toInt() and 0x1F) {
+                    7 -> sps.add(nal)
+                    8 -> pps.add(nal)
+                }
+            }
+        }
+        val firstSps = sps.firstOrNull() ?: return null
+        if (firstSps.size < 4 || pps.isEmpty()) return null
+        val out = ByteArrayOutputStream()
+        out.write(1)
+        out.write(firstSps[1].toInt() and 0xFF)
+        out.write(firstSps[2].toInt() and 0xFF)
+        out.write(firstSps[3].toInt() and 0xFF)
+        out.write(0xFF) // reserved 111111 + lengthSizeMinusOne = 3 (4-byte NAL lengths)
+        out.write(0xE0 or (sps.size and 0x1F))
+        for (s in sps) {
+            writeU16(out, s.size)
+            out.write(s)
+        }
+        out.write(pps.size and 0xFF)
+        for (p in pps) {
+            writeU16(out, p.size)
+            out.write(p)
+        }
+        return out.toByteArray()
+    }
+
+    /** Builds an HEVCDecoderConfigurationRecord from Annex-B VPS/SPS/PPS. */
+    internal fun hvcCFromAnnexB(vararg sources: ByteArray?): ByteArray? {
+        val vps = ArrayList<ByteArray>()
+        val sps = ArrayList<ByteArray>()
+        val pps = ArrayList<ByteArray>()
+        for (source in sources) {
+            if (source == null) continue
+            for (nal in splitAnnexB(source)) {
+                if (nal.size < 2) continue
+                when (hevcNalType(nal[0].toInt() and 0xFF)) {
+                    32 -> vps.add(nal)
+                    33 -> sps.add(nal)
+                    34 -> pps.add(nal)
+                }
+            }
+        }
+        val firstSps = sps.firstOrNull() ?: return null
+        if (firstSps.size < 15 || pps.isEmpty()) return null
+        val depth = runCatching { spsChromaAndBitDepth(firstSps) }.getOrNull() ?: Triple(1, 0, 0)
+        val temporalLayers = (((firstSps[2].toInt() ushr 3) and 0x07) + 1).coerceAtMost(7)
+        val out = ByteArrayOutputStream()
+        out.write(1)
+        out.write(firstSps[3].toInt() and 0xFF) // profile_space | tier | profile_idc
+        out.write(firstSps, 4, 4) // general_profile_compatibility_flags
+        out.write(firstSps, 8, 6) // general_constraint_indicator_flags
+        out.write(firstSps[14].toInt() and 0xFF) // general_level_idc
+        out.write(0xF0) // min_spatial_segmentation_idc = 0
+        out.write(0x00)
+        out.write(0xFC) // parallelismType = 0
+        out.write(0xFC or (depth.first and 0x03))
+        out.write(0xF8 or (depth.second and 0x07))
+        out.write(0xF8 or (depth.third and 0x07))
+        out.write(0x00) // avgFrameRate
+        out.write(0x00)
+        // constantFrameRate=0, numTemporalLayers, temporalIdNested=1, lengthSizeMinusOne=3
+        out.write(((temporalLayers and 0x07) shl 3) or 0x04 or 0x03)
+        val arrays = listOf(32 to vps, 33 to sps, 34 to pps).filter { it.second.isNotEmpty() }
+        out.write(arrays.size)
+        for ((type, nals) in arrays) {
+            out.write(0x80 or type) // array_completeness = 1
+            writeU16(out, nals.size)
+            for (nal in nals) {
+                writeU16(out, nal.size)
+                out.write(nal)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /** chroma_format_idc, bit_depth_luma_minus8, bit_depth_chroma_minus8 from an HEVC SPS. */
+    private fun spsChromaAndBitDepth(sps: ByteArray): Triple<Int, Int, Int> {
+        var bitPos = (2 + 1 + 12) * 8 // NAL header, sub-layer flags, profile_tier_level
+        fun bit(): Int {
+            val value = (sps[bitPos ushr 3].toInt() ushr (7 - (bitPos and 7))) and 0x01
+            bitPos++
+            return value
+        }
+        fun ue(): Int {
+            var leadingZeros = 0
+            while (bit() == 0 && leadingZeros < 31) leadingZeros++
+            var value = (1 shl leadingZeros) - 1
+            for (i in 0 until leadingZeros) value += bit() shl (leadingZeros - 1 - i)
+            return value
+        }
+        ue() // sps_seq_parameter_set_id
+        val chroma = ue()
+        if (chroma == 3) bit() // separate_colour_plane_flag
+        ue() // pic_width_in_luma_samples
+        ue() // pic_height_in_luma_samples
+        if (bit() == 1) repeat(4) { ue() } // conformance_window_flag + offsets
+        val luma = ue()
+        val chromaDepth = ue()
+        return Triple(chroma, luma, chromaDepth)
+    }
+
+    /** Rewrites an Annex-B access unit as 4-byte length-prefixed (AVCC) NAL units. */
+    internal fun annexBToLengthPrefixed(data: ByteArray): ByteArray {
+        val nals = splitAnnexB(data)
+        if (nals.isEmpty()) return data
+        var total = 0
+        for (nal in nals) total += 4 + nal.size
+        val out = ByteArray(total)
+        var pos = 0
+        for (nal in nals) {
+            out[pos] = ((nal.size ushr 24) and 0xFF).toByte()
+            out[pos + 1] = ((nal.size ushr 16) and 0xFF).toByte()
+            out[pos + 2] = ((nal.size ushr 8) and 0xFF).toByte()
+            out[pos + 3] = (nal.size and 0xFF).toByte()
+            pos += 4
+            nal.copyInto(out, pos)
+            pos += nal.size
+        }
+        return out
+    }
+
+    private fun writeU16(out: OutputStream, value: Int) {
+        out.write((value ushr 8) and 0xFF)
+        out.write(value and 0xFF)
     }
 
     private fun uint(value: Long): ByteArray {

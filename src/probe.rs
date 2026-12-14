@@ -50,7 +50,7 @@ impl ProgressTarget {
             return;
         }
         let target = match (self.start_secs, self.end_secs) {
-            (Some(s), Some(e)) if e > s => Some((e - s).min(full_secs)),
+            (Some(s), Some(e)) if e.min(full_secs) > s => Some(e.min(full_secs) - s),
             (None, Some(e)) if e > 0.0 => Some(e.min(full_secs)),
             (Some(s), None) if full_secs > s => Some(full_secs - s),
             (None, None) => Some(full_secs),
@@ -225,13 +225,63 @@ fn decode_capped_thumbnail(bytes: &[u8], max_width: u32, max_height: u32, max_al
 }
 
 #[cfg(not(target_os = "android"))]
+/// Only network stream URLs are probed; local paths, `pipe:`, and device names are rejected.
+fn is_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
+/// Builds the `--downloader-args` value for a time-sliced yt-dlp download.
+///
+/// Malformed times and empty/inverted ranges are rejected before the value reaches the
+/// command line, and accepted times are re-emitted in canonical `HH:MM:SS[.mmm]` form so
+/// raw user text never becomes part of an ffmpeg argument.
+pub fn build_ffmpeg_input_args(start_t: &str, end_t: &str) -> Result<Option<String>, String> {
+    let start_raw = start_t.trim();
+    let end_raw = end_t.trim();
+    if start_raw.is_empty() && end_raw.is_empty() {
+        return Ok(None);
+    }
+
+    let start_secs = if start_raw.is_empty() {
+        None
+    } else {
+        Some(parse_hms_to_secs(start_raw).ok_or("invalid start time; use seconds or HH:MM:SS")?)
+    };
+    let end_secs = if end_raw.is_empty() {
+        None
+    } else {
+        Some(parse_hms_to_secs(end_raw).ok_or("invalid end time; use seconds or HH:MM:SS")?)
+    };
+    if let (Some(start), Some(end)) = (start_secs, end_secs) {
+        if start >= end {
+            return Err("start time must be before end time".to_string());
+        }
+    }
+
+    let mut args = String::from("ffmpeg_i:");
+    if let Some(start) = start_secs {
+        args.push_str("-ss ");
+        args.push_str(&format_hms_input(start));
+    }
+    if let Some(end) = end_secs {
+        if start_secs.is_some() {
+            args.push(' ');
+        }
+        args.push_str("-to ");
+        args.push_str(&format_hms_input(end));
+    }
+    Ok(Some(args))
+}
+
+#[cfg(not(target_os = "android"))]
 fn run_ffmpeg_single_frame(
     input_url: &str,
     seek_secs: f64,
     cancel_flag: &AtomicBool,
     active_pid: &Arc<Mutex<Option<u32>>>,
 ) -> Option<egui::ColorImage> {
-    if cancel_flag.load(Ordering::SeqCst) {
+    if !is_http_url(input_url) || cancel_flag.load(Ordering::SeqCst) {
         return None;
     }
     let seek_arg = format!("{:.3}", seek_secs.max(0.0));
@@ -241,6 +291,8 @@ fn run_ffmpeg_single_frame(
         "-loglevel",
         "error",
         "-nostdin",
+        "-rw_timeout",
+        "8000000",
         "-user_agent",
         CHROME_UA,
         "-headers",
@@ -406,7 +458,8 @@ pub fn compute_effective_slice_secs(
     let end_secs = parse_hms_to_secs(end_t);
     let is_sliced = start_secs.is_some() || end_secs.is_some();
     let effective = match (start_secs, end_secs, full_secs) {
-        (Some(s), Some(e), _) if e > s => Some(e - s),
+        (Some(s), Some(e), Some(full)) if e.min(full) > s => Some(e.min(full) - s),
+        (Some(s), Some(e), None) if e > s => Some(e - s),
         (None, Some(e), Some(full)) if e > 0.0 => Some(e.min(full)),
         (None, Some(e), None) if e > 0.0 => Some(e),
         (Some(s), None, Some(full)) if full > s => Some(full - s),
@@ -462,10 +515,15 @@ pub fn estimate_download_size_bytes(
 #[cfg(not(target_os = "android"))]
 pub fn probe_with_ffprobe(url: &str) -> StreamProbeInfo {
     let mut info = StreamProbeInfo::default();
+    if !is_http_url(url) {
+        return info;
+    }
     let mut cmd = deps::tool_command(Tool::Ffprobe);
     cmd.args([
         "-v",
         "error",
+        "-rw_timeout",
+        "8000000",
         "-user_agent",
         CHROME_UA,
         "-headers",
@@ -574,7 +632,8 @@ pub fn probe_stream_for_progress(
 
     let full_duration = probe.duration_secs.or(api_duration_secs);
     let target_duration_secs = match (start_secs, end_secs, full_duration) {
-        (Some(s), Some(e), _) if e > s => Some(e - s),
+        (Some(s), Some(e), Some(full)) if e.min(full) > s => Some(e.min(full) - s),
+        (Some(s), Some(e), None) if e > s => Some(e - s),
         (None, Some(e), Some(full)) if e > 0.0 => Some(e.min(full)),
         (None, Some(e), None) if e > 0.0 => Some(e),
         (Some(s), None, Some(full)) if full > s => Some(full - s),
@@ -646,6 +705,8 @@ pub fn probe_stream_for_progress(
 }
 
 pub fn read_cr_lf_lines<R: Read, F: FnMut(String) -> bool>(reader: R, mut on_line: F) {
+    /// Malformed ffmpeg output must not grow memory without limit.
+    const MAX_LINE_BYTES: usize = 64 * 1024;
     let mut br = BufReader::new(reader);
     let mut buf = [0u8; 4096];
     let mut line_bytes: Vec<u8> = Vec::with_capacity(256);
@@ -664,7 +725,9 @@ pub fn read_cr_lf_lines<R: Read, F: FnMut(String) -> bool>(reader: R, mut on_lin
                     }
                 }
             } else {
-                line_bytes.push(b);
+                if line_bytes.len() < MAX_LINE_BYTES {
+                    line_bytes.push(b);
+                }
             }
         }
     }
@@ -819,5 +882,58 @@ mod tests {
             extract_ffmpeg_field("frame= 1234 fps= 60 time=00:00:20.50 speed=2.1x", "speed="),
             Some("2.1x")
         );
+    }
+
+    #[test]
+    fn slice_clamps_end_to_stream_duration() {
+        // start=100s, end=5000s, full=200s -> the reachable slice is 100s, not 200s.
+        assert_eq!(
+            compute_effective_slice_secs(Some(200.0), "00:01:40", "01:23:20"),
+            (Some(100.0), true)
+        );
+
+        let mut target = ProgressTarget {
+            duration_secs: None,
+            fps: None,
+            total_frames: None,
+            exact_frame_count: false,
+            start_secs: Some(100.0),
+            end_secs: Some(5000.0),
+            audio_only: false,
+        };
+        target.update_from_stream_duration(200.0);
+        assert_eq!(target.duration_secs, Some(100.0));
+    }
+
+    #[test]
+    fn read_cr_lf_lines_caps_line_length() {
+        let mut input = vec![b'a'; 100 * 1024];
+        input.push(b'\n');
+        input.extend_from_slice(b"tail\n");
+
+        let mut lines = Vec::new();
+        read_cr_lf_lines(&input[..], |line| {
+            lines.push(line);
+            true
+        });
+
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].len(), 64 * 1024);
+        assert_eq!(lines[1], "tail");
+    }
+
+    #[test]
+    fn validated_ff_args_use_canonical_times() {
+        assert_eq!(build_ffmpeg_input_args("", ""), Ok(None));
+        assert_eq!(
+            build_ffmpeg_input_args("100", "01:23:20"),
+            Ok(Some("ffmpeg_i:-ss 00:01:40 -to 01:23:20".to_string()))
+        );
+        assert_eq!(
+            build_ffmpeg_input_args("00:01:40", ""),
+            Ok(Some("ffmpeg_i:-ss 00:01:40".to_string()))
+        );
+        assert!(build_ffmpeg_input_args("abc", "").is_err());
+        assert!(build_ffmpeg_input_args("00:02:00", "00:01:00").is_err());
     }
 }

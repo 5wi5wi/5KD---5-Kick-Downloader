@@ -52,11 +52,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.Dispatchers
+import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
+
+private val SHARED_URL_REGEX = Regex("""https?://\S+""")
+private const val SHARED_URL_TRAILING_CHARS = ".,;:!?)]}\"'"
+
+/** Pulls the first URL out of shared text; keeps plain text unchanged when none. */
+internal fun extractSharedUrl(shared: String): String {
+    val trimmed = shared.trim()
+    val match = SHARED_URL_REGEX.find(trimmed)?.value ?: return trimmed
+    return match.trimEnd(*SHARED_URL_TRAILING_CHARS.toCharArray())
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -70,7 +79,10 @@ class MainActivity : ComponentActivity() {
         )
         RustBridge.init(applicationContext)
         DownloadRepository.init(applicationContext)
-        handleShareIntent(intent)
+        // Re-applying the original share intent on rotation would refill the input.
+        if (savedInstanceState == null) {
+            handleShareIntent(intent)
+        }
 
         setContent {
             MaterialTheme(colorScheme = FiveKdColorScheme) {
@@ -88,10 +100,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleShareIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+        if (intent?.action == Intent.ACTION_SEND && intent.type?.startsWith("text/plain") == true) {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
             if (!shared.isNullOrEmpty()) {
-                sharedUrlState.value = shared
+                sharedUrlState.value = extractSharedUrl(shared)
             }
         }
     }
@@ -121,21 +133,22 @@ fun FiveKdRootScreen(
         }
     }
 
-    var currentTab by remember { mutableStateOf(AppTab.DOWNLOADS) }
-    var urlInput by remember { mutableStateOf("") }
-    var startHms by remember { mutableStateOf("") }
-    var endHms by remember { mutableStateOf("") }
+    val vm: MainViewModel = viewModel()
+    var currentTab by vm.currentTab
+    var urlInput by vm.urlInput
+    var startHms by vm.startHms
+    var endHms by vm.endHms
 
-    var previewState by remember { mutableStateOf<VodPreviewState>(VodPreviewState.Idle) }
-    var previewRequestId by remember { mutableLongStateOf(0L) }
-    var skipNextAutoDebounce by remember { mutableStateOf(false) }
+    var previewState by vm.previewState
 
-    var updateState by remember { mutableStateOf<UpdateCheckState>(UpdateCheckState.Idle) }
-    var updateBannerDismissed by remember { mutableStateOf(false) }
+    var updateState by vm.updateState
+    var updateBannerDismissed by vm.updateBannerDismissed
 
     val activeList by DownloadRepository.activeDownloads.collectAsState()
     val completedList by DownloadRepository.completedDownloads.collectAsState()
     val logsList by DownloadRepository.logs.collectAsState()
+    val logSequence by DownloadRepository.logSequence.collectAsState()
+    val retryingIds by vm.retryingIds
     val folderLabel by DownloadRepository.outputFolderLabel.collectAsState()
     val selectedRes by DownloadRepository.selectedResolution.collectAsState()
     val selectedContainer by DownloadRepository.selectedContainer.collectAsState()
@@ -164,38 +177,6 @@ fun FiveKdRootScreen(
         }
     }
 
-    fun checkForUpdates() {
-        if (updateState is UpdateCheckState.Checking) return
-        if (githubRepo.isBlank()) {
-            updateState = UpdateCheckState.Error("GitHub repository is not embedded in this build.")
-            return
-        }
-        updateState = UpdateCheckState.Checking
-        updateBannerDismissed = false
-        DownloadRepository.addLog("[updater] Checking GitHub ($githubRepo) for newer releases...")
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                RustBridge.fetchLatestGithubRelease(githubRepo, appVersion)
-            }
-            result.fold(
-                onSuccess = { info ->
-                    if (info != null) {
-                        DownloadRepository.addLog("[updater] Update available: ${displayReleaseVersion(info.tagName)}")
-                        updateState = UpdateCheckState.Available(info)
-                    } else {
-                        DownloadRepository.addLog("[updater] 5KD is up to date ($appVersion).")
-                        updateState = UpdateCheckState.UpToDate(appVersion)
-                    }
-                },
-                onFailure = { err ->
-                    val msg = err.message ?: "Update check failed"
-                    DownloadRepository.addLog("[updater error] $msg")
-                    updateState = UpdateCheckState.Error(msg)
-                }
-            )
-        }
-    }
-
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -206,97 +187,41 @@ fun FiveKdRootScreen(
                 notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        if (checkUpdatesOnLaunch && githubRepo.isNotBlank()) {
-            checkForUpdates()
-        }
-    }
-
-    fun dismissPreview() {
-        previewRequestId++
-        previewState = VodPreviewState.Idle
-    }
-
-    fun runExtract(targetUrl: String) {
-        val trimmed = targetUrl.trim()
-        if (trimmed.isEmpty()) {
-            dismissPreview()
-            return
-        }
-        val reqId = ++previewRequestId
-        previewState = VodPreviewState.Loading(trimmed)
-
-        scope.launch {
-            val jsonStr = withContext(Dispatchers.IO) {
-                RustBridge.extractVodInfo(trimmed)
-            }
-            if (reqId != previewRequestId) return@launch
-            try {
-                val root = JSONObject(jsonStr)
-                val logsArr = root.optJSONArray("logs")
-                if (logsArr != null) {
-                    for (i in 0 until logsArr.length()) {
-                        DownloadRepository.addLog(logsArr.getString(i))
-                    }
-                }
-                if (root.optBoolean("ok", false)) {
-                    val meta = parseVodMetaJson(root)
-                    previewState = VodPreviewState.Ready(
-                        sourceUrl = trimmed,
-                        meta = meta,
-                        thumbnail = null
-                    )
-                    val thumbUrl = meta.thumbnailUrl
-                    if (thumbUrl != null) {
-                        val bmp = withContext(Dispatchers.IO) {
-                            fetchThumbnailBitmap(thumbUrl)
-                        }
-                        if (reqId == previewRequestId && bmp != null) {
-                            previewState = VodPreviewState.Ready(
-                                sourceUrl = trimmed,
-                                meta = meta,
-                                thumbnail = bmp
-                            )
-                        }
-                    }
-                } else {
-                    previewState = VodPreviewState.Error(
-                        url = trimmed,
-                        message = root.optString("error", "Extraction failed")
-                    )
-                }
-            } catch (e: Exception) {
-                previewState = VodPreviewState.Error(
-                    url = trimmed,
-                    message = "Invalid response: ${e.message}"
-                )
-            }
+        // Launch checks belong to the ViewModel: a rotation must not refire the GitHub call.
+        if (checkUpdatesOnLaunch && githubRepo.isNotBlank() && updateState is UpdateCheckState.Idle) {
+            vm.checkForUpdates(githubRepo, appVersion)
         }
     }
 
     // Debounced auto-preview matching desktop `src/ui/mod.rs`
     LaunchedEffect(urlInput) {
-        if (skipNextAutoDebounce) {
-            skipNextAutoDebounce = false
+        if (vm.skipNextAutoDebounce) {
+            vm.skipNextAutoDebounce = false
             return@LaunchedEffect
         }
         val trimmed = urlInput.trim()
-        if (trimmed.isEmpty()) {
-            dismissPreview()
-        } else if (looksLikeSupportedPreviewUrl(trimmed)) {
-            delay(420)
-            runExtract(trimmed)
-        } else {
-            dismissPreview()
+        if (trimmed.isEmpty() || !looksLikeSupportedPreviewUrl(trimmed)) {
+            vm.dismissPreview()
+            return@LaunchedEffect
         }
+        // A rotation re-enters this effect with the same URL: never restart a preview
+        // that is already loading or already resolved for it.
+        val current = previewState
+        val alreadyHandled = (current is VodPreviewState.Ready && current.sourceUrl == trimmed) ||
+            (current is VodPreviewState.Loading && current.url == trimmed) ||
+            (current is VodPreviewState.Error && current.url == trimmed)
+        if (alreadyHandled) return@LaunchedEffect
+        delay(420)
+        vm.runExtract(trimmed)
     }
 
     LaunchedEffect(incomingUrl) {
         if (!incomingUrl.isNullOrBlank()) {
-            skipNextAutoDebounce = true
+            vm.skipNextAutoDebounce = true
             urlInput = incomingUrl
             currentTab = AppTab.DOWNLOADS
             onConsumeIncomingUrl()
-            runExtract(incomingUrl)
+            vm.runExtract(incomingUrl)
         }
     }
 
@@ -318,53 +243,16 @@ fun FiveKdRootScreen(
                 startSecs = startSecs,
                 endSecs = endSecs
             )
-            skipNextAutoDebounce = true
-            urlInput = ""
-            dismissPreview()
+            vm.finishDownloadEntry()
         } else {
-            val reqId = ++previewRequestId
-            previewState = VodPreviewState.Loading(trimmed)
-            scope.launch {
-                val jsonStr = withContext(Dispatchers.IO) {
-                    RustBridge.extractVodInfo(trimmed)
-                }
-                if (reqId != previewRequestId) return@launch
-                try {
-                    val root = JSONObject(jsonStr)
-                    val logsArr = root.optJSONArray("logs")
-                    if (logsArr != null) {
-                        for (i in 0 until logsArr.length()) {
-                            DownloadRepository.addLog(logsArr.getString(i))
-                        }
-                    }
-                    if (root.optBoolean("ok", false)) {
-                        val meta = parseVodMetaJson(root)
-                        DownloadForegroundService.enqueueDownload(
-                            context = context,
-                            title = meta.sessionTitle,
-                            url = trimmed,
-                            streamUrl = meta.m3u8Url,
-                            resolution = selectedRes,
-                            containerExt = selectedContainer,
-                            startSecs = startSecs,
-                            endSecs = endSecs
-                        )
-                        skipNextAutoDebounce = true
-                        urlInput = ""
-                        dismissPreview()
-                    } else {
-                        previewState = VodPreviewState.Error(
-                            url = trimmed,
-                            message = root.optString("error", "Extraction failed")
-                        )
-                    }
-                } catch (e: Exception) {
-                    previewState = VodPreviewState.Error(
-                        url = trimmed,
-                        message = e.message ?: "Extraction failed"
-                    )
-                }
-            }
+            vm.startDownloadAfterExtract(
+                context = context,
+                targetUrl = trimmed,
+                startSecs = startSecs,
+                endSecs = endSecs,
+                resolution = selectedRes,
+                containerExt = selectedContainer
+            )
         }
     }
 
@@ -421,27 +309,27 @@ fun FiveKdRootScreen(
                         onUrlChange = { urlInput = it },
                         onClearUrl = {
                             urlInput = ""
-                            dismissPreview()
+                            vm.dismissPreview()
                         },
                         onPaste = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             val clip = cm.primaryClip?.getItemAt(0)?.text?.toString()?.trim()
                             if (!clip.isNullOrEmpty()) {
-                                skipNextAutoDebounce = true
+                                vm.skipNextAutoDebounce = true
                                 urlInput = clip
                                 if (looksLikeSupportedPreviewUrl(clip)) {
-                                    runExtract(clip)
+                                    vm.runExtract(clip)
                                 } else {
-                                    dismissPreview()
+                                    vm.dismissPreview()
                                 }
                             } else {
                                 scope.launch { snackbarHostState.showSnackbar("Clipboard is empty") }
                             }
                         },
                         previewState = previewState,
-                        onDismissPreview = ::dismissPreview,
-                        onRefreshPreview = { runExtract(it) },
-                        onCancelPreviewLoading = ::dismissPreview,
+                        onDismissPreview = vm::dismissPreview,
+                        onRefreshPreview = { vm.runExtract(it) },
+                        onCancelPreviewLoading = vm::dismissPreview,
                         selectedRes = selectedRes,
                         onSelectRes = { DownloadRepository.setSelectedResolution(context, it) },
                         selectedContainer = selectedContainer,
@@ -456,6 +344,9 @@ fun FiveKdRootScreen(
                         activeList = activeList,
                         completedList = completedList,
                         logsList = logsList,
+                        logSequence = logSequence,
+                        retryingIds = retryingIds,
+                        onRetry = { vm.retryDownload(context, it) },
                         onStartDownload = ::startDownload,
                         onPauseResume = { item ->
                             val act = if (item.status == DownloadStatus.PAUSED) {
@@ -484,7 +375,7 @@ fun FiveKdRootScreen(
                         appVersion = appVersion,
                         checkUpdatesOnLaunch = checkUpdatesOnLaunch,
                         onToggleCheckUpdates = { DownloadRepository.setCheckUpdatesOnLaunch(context, it) },
-                        onCheckForUpdates = ::checkForUpdates
+                        onCheckForUpdates = { vm.checkForUpdates(githubRepo, appVersion) }
                     )
                 }
             }
@@ -636,27 +527,27 @@ fun FiveKdRootScreen(
                     onUrlChange = { urlInput = it },
                     onClearUrl = {
                         urlInput = ""
-                        dismissPreview()
+                        vm.dismissPreview()
                     },
                     onPaste = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         val clip = cm.primaryClip?.getItemAt(0)?.text?.toString()?.trim()
                         if (!clip.isNullOrEmpty()) {
-                            skipNextAutoDebounce = true
+                            vm.skipNextAutoDebounce = true
                             urlInput = clip
                             if (looksLikeSupportedPreviewUrl(clip)) {
-                                runExtract(clip)
+                                vm.runExtract(clip)
                             } else {
-                                dismissPreview()
+                                vm.dismissPreview()
                             }
                         } else {
                             scope.launch { snackbarHostState.showSnackbar("Clipboard is empty") }
                         }
                     },
                     previewState = previewState,
-                    onDismissPreview = ::dismissPreview,
-                    onRefreshPreview = { runExtract(it) },
-                    onCancelPreviewLoading = ::dismissPreview,
+                    onDismissPreview = vm::dismissPreview,
+                    onRefreshPreview = { vm.runExtract(it) },
+                    onCancelPreviewLoading = vm::dismissPreview,
                     selectedRes = selectedRes,
                     onSelectRes = { DownloadRepository.setSelectedResolution(context, it) },
                     selectedContainer = selectedContainer,
@@ -671,6 +562,9 @@ fun FiveKdRootScreen(
                     activeList = activeList,
                     completedList = completedList,
                     logsList = logsList,
+                    logSequence = logSequence,
+                    retryingIds = retryingIds,
+                    onRetry = { vm.retryDownload(context, it) },
                     onStartDownload = ::startDownload,
                     onPauseResume = { item ->
                         val act = if (item.status == DownloadStatus.PAUSED) {
@@ -699,7 +593,7 @@ fun FiveKdRootScreen(
                     appVersion = appVersion,
                     checkUpdatesOnLaunch = checkUpdatesOnLaunch,
                     onToggleCheckUpdates = { DownloadRepository.setCheckUpdatesOnLaunch(context, it) },
-                    onCheckForUpdates = ::checkForUpdates
+                    onCheckForUpdates = { vm.checkForUpdates(githubRepo, appVersion) }
                 )
             }
         }
@@ -875,6 +769,9 @@ private fun ConsoleMainContent(
     activeList: List<DownloadTaskItem>,
     completedList: List<DownloadTaskItem>,
     logsList: List<String>,
+    logSequence: Long,
+    retryingIds: Set<Long>,
+    onRetry: (DownloadTaskItem) -> Unit,
     onStartDownload: () -> Unit,
     onPauseResume: (DownloadTaskItem) -> Unit,
     onCancelDownload: (DownloadTaskItem) -> Unit,
@@ -976,6 +873,8 @@ private fun ConsoleMainContent(
                     onResetFolder = onResetFolder,
                     activeList = activeList,
                     completedList = completedList,
+                    retryingIds = retryingIds,
+                    onRetry = onRetry,
                     onStartDownload = onStartDownload,
                     onPauseResume = onPauseResume,
                     onCancel = onCancelDownload,
@@ -984,11 +883,14 @@ private fun ConsoleMainContent(
 
                 AppTab.TERMINAL -> TerminalTabContent(
                     logs = logsList,
+                    logSequence = logSequence,
                     onClear = onClearLogs
                 )
 
                 AppTab.COMPLETED -> CompletedTabContent(
                     items = completedList,
+                    retryingIds = retryingIds,
+                    onRetry = onRetry,
                     onClear = onClearCompleted,
                     onOpen = onOpenCompleted
                 )
@@ -1033,18 +935,27 @@ private fun DownloadsTabContent(
     onResetFolder: () -> Unit,
     activeList: List<DownloadTaskItem>,
     completedList: List<DownloadTaskItem>,
+    retryingIds: Set<Long>,
+    onRetry: (DownloadTaskItem) -> Unit,
     onStartDownload: () -> Unit,
     onPauseResume: (DownloadTaskItem) -> Unit,
     onCancel: (DownloadTaskItem) -> Unit,
     onOpenCompleted: (DownloadTaskItem) -> Unit
 ) {
-    val canDownload = urlInput.isNotBlank() && previewState !is VodPreviewState.Loading
     val containers = listOf("MP4", "MKV", "TS")
     var qualityMenuExpanded by remember { mutableStateOf(false) }
     var optionsExpanded by remember { mutableStateOf(false) }
     var pendingCancel by remember { mutableStateOf<DownloadTaskItem?>(null) }
-    val startError = startHms.isNotBlank() && parseHmsToSecs(startHms) == null
-    val endError = endHms.isNotBlank() && parseHmsToSecs(endHms) == null
+    val startSecs = parseHmsToSecs(startHms)
+    val endSecs = parseHmsToSecs(endHms)
+    val startError = startHms.isNotBlank() && startSecs == null
+    val endError = endHms.isNotBlank() && endSecs == null
+    val invalidRange = endSecs != null && (startSecs ?: 0.0) >= endSecs
+    val canDownload = urlInput.isNotBlank() &&
+        previewState !is VodPreviewState.Loading &&
+        !startError &&
+        !endError &&
+        !invalidRange
     val folderSummary = if (folderLabel == "Downloads/5KD") "" else folderLabel
     val folderDisplay = folderLabel.trimEnd('/').substringAfterLast('/').ifBlank { folderLabel }
 
@@ -1162,7 +1073,7 @@ private fun DownloadsTabContent(
                             label = "Start",
                             value = startHms,
                             placeholder = "00:00:00",
-                            isError = startError,
+                            isError = startError || invalidRange,
                             onValueChange = onStartHmsChange,
                             modifier = Modifier.weight(1f)
                         )
@@ -1170,7 +1081,7 @@ private fun DownloadsTabContent(
                             label = "End",
                             value = endHms,
                             placeholder = "00:00:00",
-                            isError = endError,
+                            isError = endError || invalidRange,
                             onValueChange = onEndHmsChange,
                             modifier = Modifier.weight(1f)
                         )
@@ -1533,7 +1444,12 @@ private fun DownloadsTabContent(
             }
         } else {
             items(completedList.take(5), key = { "recent_${it.id}" }) { item ->
-                HistoryDownloadCard(item = item, onOpen = onOpenCompleted)
+                HistoryDownloadCard(
+                    item = item,
+                    onOpen = onOpenCompleted,
+                    onRetry = onRetry,
+                    retrying = item.id in retryingIds
+                )
             }
         }
     }
@@ -1727,10 +1643,10 @@ private fun TimeInputBox(
 }
 
 @Composable
-private fun TerminalTabContent(logs: List<String>, onClear: () -> Unit) {
+private fun TerminalTabContent(logs: List<String>, logSequence: Long, onClear: () -> Unit) {
     val listState = rememberLazyListState()
     var confirmClear by remember { mutableStateOf(false) }
-    LaunchedEffect(logs.size) {
+    LaunchedEffect(logSequence) {
         if (logs.isNotEmpty()) {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
             // Only follow new lines when the reader is already near the bottom.
@@ -1830,6 +1746,8 @@ private fun TerminalTabContent(logs: List<String>, onClear: () -> Unit) {
 @Composable
 private fun CompletedTabContent(
     items: List<DownloadTaskItem>,
+    retryingIds: Set<Long>,
+    onRetry: (DownloadTaskItem) -> Unit,
     onClear: () -> Unit,
     onOpen: (DownloadTaskItem) -> Unit
 ) {
@@ -1885,7 +1803,12 @@ private fun CompletedTabContent(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(items, key = { it.id }) { item ->
-                    HistoryDownloadCard(item = item, onOpen = onOpen)
+                    HistoryDownloadCard(
+                        item = item,
+                        onOpen = onOpen,
+                        onRetry = onRetry,
+                        retrying = item.id in retryingIds
+                    )
                 }
             }
         }

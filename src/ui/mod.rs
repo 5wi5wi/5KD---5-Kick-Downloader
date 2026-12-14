@@ -29,14 +29,17 @@ use crate::model::{
     TEXT_MUTED, TEXT_PRIMARY,
 };
 use crate::probe::{
-    compute_ffmpeg_progress, estimate_download_size_bytes, parse_ffmpeg_header_duration,
-    parse_ffmpeg_header_fps, probe_stream_for_progress, read_cr_lf_lines,
+    build_ffmpeg_input_args, compute_ffmpeg_progress, estimate_download_size_bytes,
+    parse_ffmpeg_header_duration, parse_ffmpeg_header_fps, probe_stream_for_progress,
+    read_cr_lf_lines,
 };
 use crate::queue;
 use crate::session::{self, SessionJob, SessionState};
 #[cfg(target_os = "windows")]
 use crate::process::CREATE_NO_WINDOW;
-use crate::process::{kill_process_tree_by_pid, set_process_tree_paused, spawn_worker};
+use crate::process::{
+    kill_process_tree_by_pid, set_process_tree_paused, spawn_worker, spawn_worker_handle,
+};
 use crate::updater::{
     check_github_latest_release, cleanup_leftover_update_files,
     cleanup_leftover_update_files_async, download_and_install_update,
@@ -49,10 +52,10 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Sums yt-dlp sidecar bytes (`*.part`, `*.part-Frag*`) for an output path.
+/// Sums yt-dlp sidecar bytes (`<name>.part*`, `<stem>.f<id>.<ext>.part*`, `.ytdl`)
+/// for an output path.
 fn partial_output_bytes(final_output: &std::path::Path) -> Option<u64> {
     let parent = final_output.parent()?;
-    let name = final_output.file_name()?.to_str()?;
     let entries = std::fs::read_dir(parent).ok()?;
     let mut total = 0u64;
     for entry in entries.flatten() {
@@ -60,13 +63,17 @@ fn partial_output_bytes(final_output: &std::path::Path) -> Option<u64> {
         let Some(file_name) = file_name.to_str() else {
             continue;
         };
-        if file_name.starts_with(name) && file_name.contains(".part") {
+        if session::is_partial_sidecar(final_output, file_name) {
             if let Ok(meta) = entry.metadata() {
                 total = total.saturating_add(meta.len());
             }
         }
     }
     (total > 0).then_some(total)
+}
+
+fn has_partial_output(final_output: &std::path::Path) -> bool {
+    partial_output_bytes(final_output).is_some()
 }
 
 /// Cached formatted count strings so steady frames avoid repeated `format!` allocations.
@@ -355,7 +362,7 @@ impl FiveKdApp {
         let mut status_text = job.status_text;
         if job.status == DownloadStatus::Interrupted {
             if let Some(path) = &job.resolved_output {
-                if std::path::Path::new(&format!("{}.part", path)).exists() {
+                if has_partial_output(std::path::Path::new(path)) {
                     status_text = "Interrupted · partial file found, resuming...".to_string();
                 }
             }
@@ -503,6 +510,17 @@ impl FiveKdApp {
             return;
         };
         let seed = self.channels_state.channels[index].last_checked.is_none();
+        if !seed && !self.has_chosen_folder() {
+            // No destination folder yet: hold the items instead of queueing downloads that
+            // would fail. `last_checked` stays unset, so the channel still seeds on the first
+            // poll after a folder is chosen.
+            self.push_log(format!(
+                "[channels] No output folder chosen; skipping auto-archive for '{}' ({} new item(s)); will seed after a folder is set.",
+                result.slug,
+                result.items.len()
+            ));
+            return;
+        }
         let fresh = if seed || self.auto_archive_enabled {
             channels::take_new(
                 &mut self.channels_state.channels[index],
@@ -527,7 +545,7 @@ impl FiveKdApp {
         }
         for item in fresh {
             self.push_log(format!("[auto-archive] {} -> {}", result.slug, item.title));
-            self.enqueue_url(item.url, true);
+            self.enqueue_url_with_times(item.url, true, String::new(), String::new());
         }
         self.save_channels_state();
         self.mark_session_dirty();
@@ -696,6 +714,49 @@ impl FiveKdApp {
         !self.output_path.trim().is_empty()
     }
 
+    /// Re-queues a failed history entry. The worker re-extracts a fresh manifest,
+    /// mirroring the Android retry path (signed Kick URLs expire).
+    pub(crate) fn retry_failed_download(&mut self, id: usize) {
+        let Some(item) = self
+            .completed_downloads
+            .iter()
+            .find(|item| item.id == id && item.status == DownloadStatus::Failed)
+            .cloned()
+        else {
+            return;
+        };
+        if !self.ensure_deps_ready() {
+            return;
+        }
+        // `url` may have been overwritten with the expired signed `m3u8_url`
+        // (WorkerEvent::Extracted); prefer the stable source URL when known.
+        let retry_url = if item.source_url.is_empty() {
+            item.url.clone()
+        } else {
+            item.source_url.clone()
+        };
+        if self.enqueue_item(
+            retry_url,
+            true,
+            item.start_time.clone(),
+            item.end_time.clone(),
+            item.resolution,
+            item.container_ext,
+            item.output_path.clone(),
+        ) {
+            self.pump_queue();
+        }
+    }
+
+    fn ensure_deps_ready(&mut self) -> bool {
+        if let Err(error) = deps::resolve_all() {
+            self.push_log(format!("[deps] Cannot start download yet: {}", error));
+            self.start_dependency_bootstrap();
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn toggle_pause_download(&mut self, id: usize) {
         let mut log_msg: Option<String> = None;
         if let Some(item) = self.active_downloads.iter_mut().find(|i| i.id == id) {
@@ -768,6 +829,36 @@ impl FiveKdApp {
     }
 
     fn enqueue_url(&mut self, raw_url: String, start_requested: bool) -> bool {
+        let start_time = self.start_time.trim().to_string();
+        let end_time = self.end_time.trim().to_string();
+        self.enqueue_url_with_times(raw_url, start_requested, start_time, end_time)
+    }
+
+    fn enqueue_url_with_times(
+        &mut self,
+        raw_url: String,
+        start_requested: bool,
+        start_time: String,
+        end_time: String,
+    ) -> bool {
+        let res = self.resolution;
+        let ext = self.container_ext;
+        let custom_out = self.output_path.trim().to_string();
+        self.enqueue_item(raw_url, start_requested, start_time, end_time, res, ext, custom_out)
+    }
+
+    /// Enqueue with explicit job settings, so a retry keeps the failed item's
+    /// recorded quality, container, output path, and trim bounds.
+    fn enqueue_item(
+        &mut self,
+        raw_url: String,
+        start_requested: bool,
+        start_time: String,
+        end_time: String,
+        res: Resolution,
+        ext: ContainerExt,
+        custom_out: String,
+    ) -> bool {
         if self.active_downloads.len() >= MAX_QUEUE_ITEMS {
             self.push_log(format!(
                 "[queue] Queue full ({} items); skipped {}.",
@@ -796,11 +887,6 @@ impl FiveKdApp {
         let id = self.next_id;
         self.next_id += 1;
 
-        let res = self.resolution;
-        let ext = self.container_ext;
-        let start_time = self.start_time.trim().to_string();
-        let end_time = self.end_time.trim().to_string();
-        let custom_out = self.output_path.trim().to_string();
         let initial_title = prefetched_meta
             .as_ref()
             .map(|m| format!("{} ({})", m.session_title, m.duration_formatted))
@@ -916,9 +1002,12 @@ impl FiveKdApp {
         if input.is_empty() || !self.has_chosen_folder() {
             return;
         }
-        if let Err(error) = deps::resolve_all() {
-            self.push_log(format!("[deps] Cannot start download yet: {}", error));
-            self.start_dependency_bootstrap();
+        if let Err(error) = crate::probe::build_ffmpeg_input_args(&self.start_time, &self.end_time) {
+            self.push_log(format!("[slice error] {}", error));
+            self.paste_notice = Some((format!("Invalid trim times: {}", error), Instant::now()));
+            return;
+        }
+        if !self.ensure_deps_ready() {
             return;
         }
 
@@ -948,6 +1037,9 @@ impl FiveKdApp {
             self.url_input.clear();
             self.last_observed_url.clear();
             self.dismiss_vod_preview();
+            // Trim bounds belong to the batch just queued; keep them out of the next VOD.
+            self.start_time.clear();
+            self.end_time.clear();
             self.pump_queue();
         } else {
             self.push_log("[queue] No new URLs were added.".to_string());
@@ -1090,25 +1182,23 @@ impl FiveKdApp {
                 }
             }
 
-            if !start_t.is_empty() || !end_t.is_empty() {
-                let mut ff_args = String::with_capacity(40);
-                ff_args.push_str("ffmpeg_i:");
-                if !start_t.is_empty() {
-                    ff_args.push_str("-ss ");
-                    ff_args.push_str(&start_t);
+            match build_ffmpeg_input_args(&start_t, &end_t) {
+                Ok(Some(ff_args)) => {
+                    cmd.arg("--downloader-args").arg(ff_args);
                 }
-                if !end_t.is_empty() {
-                    if !start_t.is_empty() {
-                        ff_args.push(' ');
-                    }
-                    ff_args.push_str("-to ");
-                    ff_args.push_str(&end_t);
+                Ok(None) => {}
+                Err(error) => {
+                    let message = format!("[slice error] {}", error);
+                    let _ = tx_worker.send(WorkerEvent::Log(message.clone()));
+                    let _ = tx_worker.send(WorkerEvent::Finished(id, false, message, None));
+                    notifier_worker.wake_immediate();
+                    return;
                 }
-                cmd.arg("--downloader-args").arg(ff_args);
             }
 
             cmd.arg("-o")
                 .arg(&final_output)
+                .arg("--")
                 .arg(&extracted.m3u8_url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1141,14 +1231,14 @@ impl FiveKdApp {
                         let _ = set_process_tree_paused(spawned_pid, true);
                     }
 
-                    if let Some(stderr) = child.stderr.take() {
+                    let stderr_handle = child.stderr.take().map(|stderr| {
                         let tx_err = tx_worker.clone();
                         let cancel_err = cancel_flag.clone();
                         let notifier_err = notifier_worker.clone();
                         let tx_err_guard = tx_err.clone();
                         let notifier_err_guard = notifier_err.clone();
                         let mut target_err = progress_target;
-                        spawn_worker("download-stderr", tx_err_guard, notifier_err_guard, move || {
+                        spawn_worker_handle("download-stderr", tx_err_guard, notifier_err_guard, move || {
                             let mut last_prog = Instant::now()
                                 .checked_sub(Duration::from_secs(1))
                                 .unwrap_or_else(Instant::now);
@@ -1196,8 +1286,8 @@ impl FiveKdApp {
                                 notifier_err.wake_throttled();
                                 true
                             });
-                        });
-                    }
+                        })
+                    });
 
                     if let Some(stdout) = child.stdout.take() {
                         read_cr_lf_lines(stdout, |line| {
@@ -1223,6 +1313,11 @@ impl FiveKdApp {
                     }
 
                     let status = child.wait();
+                    // Drain the stderr reader before reporting: it owns the final error
+                    // lines, and `Finished` must not reach the UI ahead of them.
+                    if let Some(handle) = stderr_handle {
+                        let _ = handle.join();
+                    }
                     if cancel_flag.load(Ordering::SeqCst) {
                         return;
                     }
@@ -1318,6 +1413,9 @@ impl FiveKdApp {
                         item.saved_file_path = saved_path;
                         item.status_text = msg;
                         self.push_completed(item);
+                        // Persist immediately: a crash right after this point must not
+                        // restore the job as Active (and re-download it).
+                        self.persist_session();
                         self.pump_queue();
                     }
                 }
@@ -1461,6 +1559,17 @@ impl FiveKdApp {
 impl eframe::App for FiveKdApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_inflight_seek_frame();
+        // Kill every live yt-dlp/ffmpeg tree before saving: a surviving child keeps its
+        // `.part` files locked and would leave the job as Active in session.json.
+        for item in &self.active_downloads {
+            item.cancel_flag.store(true, Ordering::SeqCst);
+            item.pause_flag.store(false, Ordering::SeqCst);
+            if let Ok(guard) = item.child_pid.lock() {
+                if let Some(pid) = *guard {
+                    kill_process_tree_by_pid(pid);
+                }
+            }
+        }
         self.persist_session();
         self.persist_config();
     }
@@ -1479,7 +1588,9 @@ impl eframe::App for FiveKdApp {
             .channels
             .iter()
             .any(|channel| channel.enabled);
-        if !self.channel_poll_inflight && has_enabled_channels {
+        // Background polling only runs while auto-archive is on; "Check now" calls
+        // `start_channel_poll` directly and is unaffected.
+        if !self.channel_poll_inflight && has_enabled_channels && self.auto_archive_enabled {
             let interval = self.channel_poll_seconds.clamp(120, 86_400);
             let due = self
                 .last_channel_poll
@@ -1584,5 +1695,53 @@ impl eframe::App for FiveKdApp {
                     Tab::About => self.render_about_tab(ui),
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_output_bytes_counts_split_stream_fragments() {
+        let dir = std::env::temp_dir().join(format!(
+            "5kd_partial_bytes_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let output = dir.join("vod.mkv");
+        std::fs::write(&output, b"merged").expect("write final");
+        std::fs::write(dir.join("vod.mkv.f137.mp4.part"), vec![0u8; 100]).expect("write part");
+        std::fs::write(dir.join("vod.f140.m4a.part"), vec![0u8; 50]).expect("write stem part");
+        std::fs::write(dir.join("other.bin.part"), vec![0u8; 999]).expect("write other");
+
+        let total = partial_output_bytes(&output);
+
+        assert_eq!(total, Some(150));
+        assert!(has_partial_output(&output));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_output_bytes_ignores_completed_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "5kd_partial_none_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let output = dir.join("vod.mkv");
+        std::fs::write(&output, b"merged").expect("write final");
+
+        assert_eq!(partial_output_bytes(&output), None);
+        assert!(!has_partial_output(&output));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

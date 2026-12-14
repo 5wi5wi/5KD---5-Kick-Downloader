@@ -1,2 +1,3 @@
 -keep class com.fivekd.app.RustBridge { *; }
 -keep class com.fivekd.app.DownloadCallback { *; }
+-keep class * implements com.fivekd.app.DownloadCallback { *; }

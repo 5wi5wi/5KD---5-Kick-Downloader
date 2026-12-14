@@ -17,6 +17,7 @@ import org.json.JSONTokener
 import java.io.ByteArrayInputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 interface DownloadCallback {
@@ -92,7 +93,7 @@ object RustBridge {
         }
 
         val ctx = appContext ?: return null
-        if (url.startsWith("https://kick.com/")) {
+        if (url.startsWith("https://kick.com/", ignoreCase = true)) {
             return fetchViaWebView(ctx, url)
         }
         return null
@@ -107,10 +108,12 @@ object RustBridge {
         mainHandler.post {
             var webView: WebView? = null
             var finished = false
+            var timeout: Runnable? = null
 
             fun complete(value: String?) {
                 if (finished) return
                 finished = true
+                timeout?.let { mainHandler.removeCallbacks(it) }
                 resultRef.set(value)
                 try {
                     CookieManager.getInstance().flush()
@@ -172,7 +175,9 @@ object RustBridge {
                     }
                 }
 
-                mainHandler.postDelayed({ complete(null) }, 10_000)
+                val timeoutRunnable = Runnable { complete(null) }
+                timeout = timeoutRunnable
+                mainHandler.postDelayed(timeoutRunnable, 10_000)
                 wv.loadUrl(
                     url,
                     mapOf(
@@ -199,6 +204,7 @@ object RustBridge {
     @JvmStatic
     @SuppressLint("SetJavaScriptEnabled")
     fun extractVodManifest(pageUrl: String): String? {
+        if (!pageUrl.startsWith("https://kick.com/", ignoreCase = true)) return null
         val ctx = appContext ?: return null
         val mainHandler = Handler(Looper.getMainLooper())
         val resultRef = AtomicReference<String?>(null)
@@ -206,11 +212,12 @@ object RustBridge {
 
         mainHandler.post {
             var webView: WebView? = null
-            var finished = false
+            val finished = AtomicBoolean(false)
+            var timeout: Runnable? = null
 
             fun complete(value: String?) {
-                if (finished) return
-                finished = true
+                if (!finished.compareAndSet(false, true)) return
+                timeout?.let { mainHandler.removeCallbacks(it) }
                 resultRef.set(value)
                 try {
                     CookieManager.getInstance().flush()
@@ -239,7 +246,7 @@ object RustBridge {
                         request: WebResourceRequest?
                     ): WebResourceResponse? {
                         val reqUrl = request?.url?.toString() ?: return null
-                        if (finished) return null
+                        if (finished.get()) return null
 
                         if (reqUrl.contains("/api/v1/stream/vod_session")) {
                             try {
@@ -278,7 +285,9 @@ object RustBridge {
                     }
                 }
 
-                mainHandler.postDelayed({ complete(null) }, 15_000)
+                val timeoutRunnable = Runnable { complete(null) }
+                timeout = timeoutRunnable
+                mainHandler.postDelayed(timeoutRunnable, 15_000)
                 wv.loadUrl(pageUrl)
             } catch (_: Throwable) {
                 complete(null)
@@ -367,19 +376,6 @@ object RustBridge {
         }
     }
 
-    private fun isNewerVersion(remoteTag: String, localVersion: String): Boolean {
-        val rParts = remoteTag.trim().trimStart('v', 'V').split('-', '+').first().split('.').map { it.toIntOrNull() ?: 0 }
-        val lParts = localVersion.trim().trimStart('v', 'V').split('-', '+').first().split('.').map { it.toIntOrNull() ?: 0 }
-        val maxLen = maxOf(rParts.size, lParts.size, 3)
-        for (i in 0 until maxLen) {
-            val r = rParts.getOrElse(i) { 0 }
-            val l = lParts.getOrElse(i) { 0 }
-            if (r > l) return true
-            if (r < l) return false
-        }
-        return false
-    }
-
     @JvmStatic
     external fun extractVodInfo(url: String): String
 
@@ -402,4 +398,50 @@ object RustBridge {
 
     @JvmStatic
     external fun cancelDownload(id: Long)
+}
+
+/**
+ * Mirrors Rust's `updater::is_newer_version`: a leading or trailing `v` is ignored, numeric
+ * components compare left to right, and a prerelease (`-beta`, `-rc`) sorts older than the
+ * matching stable release. Kept top-level so unit tests never load the native library.
+ */
+internal fun isNewerVersion(remoteTag: String, localVersion: String): Boolean {
+    val (remoteNums, remotePre) = splitVersionTag(remoteTag)
+    val (localNums, localPre) = splitVersionTag(localVersion)
+    val maxLen = maxOf(remoteNums.size, localNums.size)
+    for (i in 0 until maxLen) {
+        val r = remoteNums.getOrElse(i) { 0 }
+        val l = localNums.getOrElse(i) { 0 }
+        if (r != l) return r > l
+    }
+    return when {
+        remotePre == null && localPre == null -> false
+        remotePre == null -> true
+        localPre == null -> false
+        else -> comparePrerelease(remotePre, localPre) > 0
+    }
+}
+
+/** Splits `v2.0.0-beta.1` into `[2, 0, 0]` and `beta.1`; the suffix is never numeric input. */
+private fun splitVersionTag(tag: String): Pair<List<Int>, String?> {
+    val trimmed = tag.trim().trimStart('v', 'V').trimEnd('v', 'V')
+    val sep = trimmed.indexOfFirst { it == '-' || it == '+' }
+    val core = if (sep >= 0) trimmed.substring(0, sep) else trimmed
+    val pre = if (sep >= 0) trimmed.substring(sep + 1).ifEmpty { null } else null
+    return core.split('.').map { it.toIntOrNull() ?: 0 } to pre
+}
+
+/** Semver prerelease ordering: numeric identifiers numerically, others lexically, shorter first. */
+private fun comparePrerelease(a: String, b: String): Int {
+    val aParts = a.split('.', '-', '_').filter { it.isNotEmpty() }
+    val bParts = b.split('.', '-', '_').filter { it.isNotEmpty() }
+    for (i in 0 until maxOf(aParts.size, bParts.size)) {
+        val x = aParts.getOrNull(i) ?: return -1
+        val y = bParts.getOrNull(i) ?: return 1
+        val nx = x.toLongOrNull()
+        val ny = y.toLongOrNull()
+        val cmp = if (nx != null && ny != null) nx.compareTo(ny) else x.compareTo(y)
+        if (cmp != 0) return cmp
+    }
+    return 0
 }

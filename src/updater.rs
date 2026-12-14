@@ -13,204 +13,10 @@ use crate::model::{
     UiNotifier, UpdateReleaseInfo, WorkerEvent, APP_VERSION, INSTALLER_ASSET_NAME,
 };
 
-/// Minimal, zero-dependency FIPS 180-4 SHA-256 streaming hasher for verifying downloaded updates.
-pub struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bytes: u64,
-}
-
-impl Sha256 {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    pub fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
-
-        if self.buf_len > 0 {
-            let need = 64 - self.buf_len;
-            let take = data.len().min(need);
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                self.compress(&block);
-                self.buf_len = 0;
-            }
-        }
-
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
-        }
-
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    pub fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            self.compress(&block);
-            self.buf_len = 0;
-        }
-
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        self.compress(&block);
-
-        let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
-    pub fn finalize_hex(self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let digest = self.finalize();
-        let mut s = String::with_capacity(64);
-        for b in digest {
-            s.push(HEX[(b >> 4) as usize] as char);
-            s.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        s
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-
-        for (&k_i, &w_i) in Self::K.iter().zip(&w) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(k_i)
-                .wrapping_add(w_i);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
-    }
-}
-
-pub fn is_valid_sha256_hex(s: &str) -> bool {
-    let bytes = s.trim().as_bytes();
-    bytes.len() == 64 && bytes.iter().all(|b| b.is_ascii_hexdigit())
-}
-
-fn constant_time_eq_hex(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
-    }
-    diff == 0
-}
-
-/// Parses a standard `SHA256SUMS.txt` manifest (or single-file `.sha256`) and returns
-/// the lowercase 64-char SHA-256 hex digest matching `asset_name`.
-pub fn parse_sha256_manifest(manifest_text: &str, asset_name: &str) -> Option<String> {
-    let target = asset_name.trim();
-    for raw_line in manifest_text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        if !is_valid_sha256_hex(hash) {
-            continue;
-        }
-        if let Some(file_token) = parts.next() {
-            let cleaned = file_token
-                .trim_start_matches('*')
-                .trim_start_matches("./")
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(file_token);
-            if cleaned.eq_ignore_ascii_case(target) {
-                return Some(hash.to_ascii_lowercase());
-            }
-        }
-    }
-    None
-}
+use crate::integrity::{
+    constant_time_eq_hex, is_allowed_github_download_url, is_valid_sha256_hex,
+    parse_sha256_manifest, Sha256,
+};
 
 fn parse_github_asset_digest(asset: &Value) -> Option<String> {
     let raw = non_empty_str(asset.get("digest"))?;
@@ -224,45 +30,90 @@ fn parse_github_asset_digest(asset: &Value) -> Option<String> {
     }
 }
 
-fn updater_temp_dir() -> PathBuf {
-    env::temp_dir().join("5kd_updater")
+/// User-private root for downloaded installers (never a world-writable temp dir).
+fn updater_root_dir() -> Option<PathBuf> {
+    crate::deps::app_data_dir().map(|dir| dir.join("updater"))
+}
+
+/// Per-run staging folder so a startup sweep can never delete an in-flight update.
+fn updater_staging_dir() -> Option<PathBuf> {
+    updater_root_dir().map(|dir| dir.join(format!("updater-{}", std::process::id())))
+}
+
+/// Creates `dir` readable only by the current user (0700 on Unix).
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("Failed to create updater folder: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to restrict updater folder permissions: {}", e))?;
+    }
+    Ok(())
+}
+
+/// Removes staging folders left by earlier runs, never the one this process owns.
+/// Returns `true` once nothing stale remains.
+fn sweep_leftover_update_files() -> bool {
+    let Some(root) = updater_root_dir() else {
+        return true;
+    };
+    let own = updater_staging_dir();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return true;
+    };
+    let mut clean = true;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if Some(&path) == own.as_ref() {
+            continue;
+        }
+        let removed = if path.is_dir() {
+            fs::remove_dir_all(&path).is_ok()
+        } else {
+            fs::remove_file(&path).is_ok()
+        };
+        if !removed && path.exists() {
+            clean = false;
+        }
+    }
+    clean
 }
 
 /// Deletes any leftover downloaded installers, staging folders, or updater helper binaries.
 pub fn cleanup_leftover_update_files() {
-    let dir = updater_temp_dir();
-    if dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
-    }
+    let _ = sweep_leftover_update_files();
 }
 
 /// Retries cleanup briefly in the background so a just-exited Windows update helper
 /// has time to release its executable image lock before its folder is removed.
 pub fn cleanup_leftover_update_files_async() {
-    let dir = updater_temp_dir();
-    if !dir.exists() {
+    if sweep_leftover_update_files() {
         return;
     }
-    if fs::remove_dir_all(&dir).is_ok() {
-        return;
-    }
-    thread::spawn(move || {
+    thread::spawn(|| {
         for _ in 0..16 {
             thread::sleep(Duration::from_millis(250));
-            if !dir.exists() || fs::remove_dir_all(&dir).is_ok() {
+            if sweep_leftover_update_files() {
                 break;
             }
         }
     });
 }
 
-pub fn parse_version_numbers(tag: &str) -> Vec<u32> {
+/// Splits a tag into its numeric core (`2.0.0`) and its prerelease suffix (`beta.1`).
+/// The suffix is never parsed as extra numeric components.
+fn split_version_tag(tag: &str) -> (Vec<u32>, Option<&str>) {
     let trimmed = tag
         .trim()
         .trim_start_matches(['v', 'V'])
         .trim_end_matches(['v', 'V']);
+    let (core, pre) = match trimmed.find(['-', '+']) {
+        Some(idx) => (&trimmed[..idx], Some(&trimmed[idx + 1..])),
+        None => (trimmed, None),
+    };
     let mut nums = Vec::new();
-    for part in trimmed.split(['.', '-', '_']) {
+    for part in core.split(['.', '_']) {
         let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty() {
             if let Ok(n) = digits.parse::<u32>() {
@@ -270,14 +121,44 @@ pub fn parse_version_numbers(tag: &str) -> Vec<u32> {
             }
         }
     }
-    nums
+    (nums, pre.filter(|p| !p.is_empty()))
+}
+
+/// Semver-style prerelease ordering: numeric identifiers compare numerically, others
+/// lexically, and a shorter identifier list sorts first.
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let a_parts: Vec<&str> = a.split(['.', '-', '_']).filter(|s| !s.is_empty()).collect();
+    let b_parts: Vec<&str> = b.split(['.', '-', '_']).filter(|s| !s.is_empty()).collect();
+    for i in 0..a_parts.len().max(b_parts.len()) {
+        match (a_parts.get(i), b_parts.get(i)) {
+            (Some(x), Some(y)) => {
+                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+                    _ => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => break,
+        }
+    }
+    Ordering::Equal
+}
+
+pub fn parse_version_numbers(tag: &str) -> Vec<u32> {
+    split_version_tag(tag).0
 }
 
 /// Returns `true` only when both tags contain numeric version components and `latest` > `current`.
+/// Prerelease tags (`2.0.0-beta.1`) sort older than the matching stable release (`2.0.0`).
 /// Non-numeric tags (e.g., `"stable"`) never trigger an update.
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
-    let a = parse_version_numbers(latest);
-    let b = parse_version_numbers(current);
+    let (a, a_pre) = split_version_tag(latest);
+    let (b, b_pre) = split_version_tag(current);
     if a.is_empty() || b.is_empty() {
         return false;
     }
@@ -289,13 +170,12 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
             return av > bv;
         }
     }
-    false
-}
-
-pub fn is_allowed_github_download_url(url: &str) -> bool {
-    url.starts_with("https://github.com/")
-        || url.starts_with("https://objects.githubusercontent.com/")
-        || url.starts_with("https://release-assets.githubusercontent.com/")
+    match (a_pre, b_pre) {
+        (None, None) => false,
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(x), Some(y)) => compare_prerelease(x, y) == std::cmp::Ordering::Greater,
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -310,8 +190,31 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// HTTP client that only follows redirects to GitHub-controlled download hosts.
+fn github_download_client(
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> Result<reqwest::blocking::Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            attempt.error("Too many redirects while downloading update")
+        } else if !is_allowed_github_download_url(attempt.url().as_str()) {
+            attempt.error("Refused redirect to untrusted host during update download")
+        } else {
+            attempt.follow()
+        }
+    });
+
+    reqwest::blocking::Client::builder()
+        .user_agent(format!("5KD-Updater/{}", APP_VERSION))
+        .connect_timeout(connect_timeout)
+        .timeout(timeout)
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| format!("Failed to initialize download client: {}", e))
+}
+
 fn fetch_manifest_sha256(
-    client: &reqwest::blocking::Client,
     ua: &str,
     assets: &[Value],
     asset_name: &str,
@@ -337,7 +240,7 @@ fn fetch_manifest_sha256(
         return Err("Refused untrusted checksum manifest URL".to_string());
     }
 
-    let resp = client
+    let resp = github_download_client(Duration::from_secs(15), Duration::from_secs(60))?
         .get(manifest_url)
         .header("User-Agent", ua)
         .send()
@@ -354,13 +257,35 @@ fn fetch_manifest_sha256(
     Ok(parse_sha256_manifest(&text, asset_name))
 }
 
+/// Strict `owner/repo` slug: letters, digits, `.`, `_`, `-`, exactly one slash.
+fn is_valid_repo_slug(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    let slug_ok = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    slug_ok(owner) && slug_ok(name)
+}
+
 pub fn check_github_latest_release(repo: &str) -> Result<Option<UpdateReleaseInfo>, String> {
     let clean_repo = repo.trim().trim_matches('/');
-    if clean_repo.is_empty() || !clean_repo.contains('/') {
+    if clean_repo.is_empty() {
         return Err(
             "GitHub repository is not configured (set owner/repo in build or About tab)."
                 .to_string(),
         );
+    }
+    if !is_valid_repo_slug(clean_repo) {
+        return Err(format!(
+            "Invalid GitHub repository '{}': expected owner/repo using only letters, digits, '.', '_', '-'.",
+            clean_repo
+        ));
     }
 
     let client = shared_http_client()?;
@@ -443,7 +368,7 @@ pub fn check_github_latest_release(repo: &str) -> Result<Option<UpdateReleaseInf
 
     // Require a published SHA-256 digest (from SHA256SUMS.txt and/or GitHub asset digest)
     let api_digest = parse_github_asset_digest(matched_asset);
-    let manifest_digest = fetch_manifest_sha256(client, &ua, assets, &asset_name)?;
+    let manifest_digest = fetch_manifest_sha256(&ua, assets, &asset_name)?;
     let expected_sha256 = match (manifest_digest, api_digest) {
         (Some(m), Some(a)) => {
             if !constant_time_eq_hex(&m, &a) {
@@ -601,14 +526,17 @@ pub fn maybe_run_windows_update_helper() -> bool {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        let _ = cmd.status();
+        let installer_ok = matches!(cmd.status(), Ok(status) if status.success());
 
-        // Remove the downloaded setup executable right after installation completes
-        for _ in 0..10 {
-            if !installer.exists() || fs::remove_file(installer).is_ok() {
-                break;
+        // Only delete the setup executable once it actually installed; a failed run keeps
+        // the installer on disk for diagnostics instead of vanishing silently.
+        if installer_ok {
+            for _ in 0..10 {
+                if !installer.exists() || fs::remove_file(installer).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
             }
-            thread::sleep(Duration::from_millis(200));
         }
     }
 
@@ -694,6 +622,23 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Probes the install folder so we fail before the app exits and cannot be replaced.
+#[cfg(not(target_os = "windows"))]
+fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
+    let probe = dir.join(".5kd-write-probe");
+    match fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "Installation folder '{}' is not writable ({}); run the updater with the permissions that installed 5KD.",
+            dir.display(),
+            e
+        )),
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 fn spawn_platform_installer_and_restart(
     archive_path: &Path,
@@ -701,6 +646,11 @@ fn spawn_platform_installer_and_restart(
 ) -> Result<(), String> {
     let current_exe =
         env::current_exe().map_err(|e| format!("Could not resolve current executable: {}", e))?;
+    let install_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Could not resolve installation directory".to_string())?;
+    ensure_dir_writable(install_dir)?;
+
     let extract_dir = updater_dir.join("extract");
     fs::create_dir_all(&extract_dir)
         .map_err(|e| format!("Failed to create extract directory: {}", e))?;
@@ -791,32 +741,15 @@ pub fn download_and_install_update(
         return Err("Refused update with missing or malformed SHA-256 checksum".to_string());
     }
 
-    cleanup_leftover_update_files();
-    let updater_dir = updater_temp_dir();
-    fs::create_dir_all(&updater_dir)
-        .map_err(|e| format!("Failed to create updater folder: {}", e))?;
+    let updater_dir = updater_staging_dir()
+        .ok_or_else(|| "Failed to resolve a private app data folder for updates".to_string())?;
+    create_private_dir(&updater_dir)?;
 
     let safe_asset = sanitize_filename(&info.asset_name, INSTALLER_ASSET_NAME);
     let part_path = updater_dir.join(format!("{}.part", safe_asset));
     let final_path = updater_dir.join(&safe_asset);
 
-    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 10 {
-            attempt.error("Too many redirects while downloading update")
-        } else if !is_allowed_github_download_url(attempt.url().as_str()) {
-            attempt.error("Refused redirect to untrusted host during update download")
-        } else {
-            attempt.follow()
-        }
-    });
-
-    let dl_client = reqwest::blocking::Client::builder()
-        .user_agent(format!("5KD-Updater/{}", APP_VERSION))
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
-        .redirect(redirect_policy)
-        .build()
-        .map_err(|e| format!("Failed to initialize download client: {}", e))?;
+    let dl_client = github_download_client(Duration::from_secs(15), Duration::from_secs(300))?;
 
     let mut resp = dl_client
         .get(&info.download_url)
@@ -928,27 +861,52 @@ mod tests {
     }
 
     #[test]
-    fn allowed_github_download_url_enforces_exact_prefixes() {
-        assert!(is_allowed_github_download_url(
-            "https://github.com/owner/repo/releases/download/v1.1/5KD-windows-x86_64-setup.exe"
-        ));
-        assert!(is_allowed_github_download_url(
-            "https://objects.githubusercontent.com/github-production-release-asset/123"
-        ));
-        assert!(is_allowed_github_download_url(
-            "https://release-assets.githubusercontent.com/github-production-release-asset/456"
-        ));
+    fn prerelease_tags_sort_older_than_matching_stable_release() {
+        assert!(!is_newer_version("v2.0.0-beta.1", "v2.0.0"));
+        assert!(!is_newer_version("2.0.0-rc1", "2.0.0"));
+        assert!(is_newer_version("v2.0.0", "v2.0.0-beta.1"));
+        assert!(is_newer_version("v2.0.0", "2.0.0-rc1"));
 
-        assert!(!is_allowed_github_download_url(
-            "http://github.com/owner/repo/releases/download/v1.1/5KD.exe"
-        ));
-        assert!(!is_allowed_github_download_url(
-            "https://github.com.evil.com/owner/repo/5KD.exe"
-        ));
-        assert!(!is_allowed_github_download_url(
-            "https://evil.com/https://github.com/5KD.exe"
-        ));
-        assert!(!is_allowed_github_download_url(""));
+        // Prerelease suffix is not a fourth numeric component
+        assert_eq!(parse_version_numbers("v2.0.0-beta.1"), vec![2, 0, 0]);
+        assert_eq!(parse_version_numbers("2.0.0-rc1"), vec![2, 0, 0]);
+
+        // Prerelease vs prerelease, and a higher core still wins
+        assert!(is_newer_version("v2.0.0-rc.2", "v2.0.0-rc.1"));
+        assert!(!is_newer_version("v2.0.0-beta.9", "v2.0.0-beta.10"));
+        assert!(is_newer_version("v2.0.0-beta.10", "v2.0.0-beta.9"));
+        assert!(!is_newer_version("v2.0.0-beta.1", "v2.0.0-beta.1"));
+        assert!(is_newer_version("v2.1.0-beta.1", "v2.0.0"));
+    }
+
+    #[test]
+    fn trailing_v_suffix_is_ignored() {
+        assert!(is_newer_version("2.3v", "2.2"));
+        assert!(!is_newer_version("2.2v", "2.3"));
+        assert_eq!(parse_version_numbers("2.3v"), vec![2, 3]);
+    }
+
+    #[test]
+    fn repo_slug_validation_rejects_malformed_values() {
+        assert!(is_valid_repo_slug("5wi/5KD"));
+        assert!(is_valid_repo_slug("owner.name/repo_name-1"));
+        for bad in [
+            "",
+            "owner",
+            "owner/",
+            "/repo",
+            "owner/repo/extra",
+            "own er/repo",
+            "owner/re po",
+            "owner/repo?x=1",
+            "owner\\repo",
+            "../etc",
+            "./repo",
+        ] {
+            assert!(!is_valid_repo_slug(bad), "should reject {:?}", bad);
+        }
+        assert!(check_github_latest_release("../etc").is_err());
+        assert!(check_github_latest_release("owner/repo/extra").is_err());
     }
 
     #[test]

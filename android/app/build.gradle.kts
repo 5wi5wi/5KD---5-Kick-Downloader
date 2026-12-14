@@ -13,6 +13,24 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseKeyAlias.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank()
 
+val appVersion = (project.findProperty("appVersion") as String?)?.trim()
+    ?.takeIf { it.isNotEmpty() } ?: "2.2"
+
+// versionCode: -PappVersionCode wins; otherwise derive a monotonic code from
+// the version (2.3.1 -> 20301) and the CI run number, whichever is larger.
+val versionParts = appVersion
+    .split('.', '-', '+', '_')
+    .take(3)
+    .map { part -> part.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+val versionCodeFromVersion = versionParts.getOrElse(0) { 0 } * 10_000 +
+    versionParts.getOrElse(1) { 0 } * 100 +
+    versionParts.getOrElse(2) { 0 }
+val versionCodeFromEnv = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+val appVersionCode = (
+    (project.findProperty("appVersionCode") as String?)?.toIntOrNull()
+        ?: maxOf(versionCodeFromVersion, versionCodeFromEnv)
+    ).coerceAtLeast(1)
+
 android {
     namespace = "com.fivekd.app"
     compileSdk = 36
@@ -21,8 +39,8 @@ android {
         applicationId = "com.fivekd.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 22
-        versionName = (project.findProperty("appVersion") as String?) ?: "2.2"
+        versionCode = appVersionCode
+        versionName = appVersion
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -45,7 +63,8 @@ android {
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -87,4 +106,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

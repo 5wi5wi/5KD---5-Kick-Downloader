@@ -28,7 +28,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -36,10 +35,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToLong
 
 // DESIGN.md Palette: "The Broadcast Console"
@@ -508,7 +511,9 @@ fun cleanDownloadStatus(statusText: String, resolution: String, containerExt: St
 @Composable
 fun HistoryDownloadCard(
     item: DownloadTaskItem,
-    onOpen: ((DownloadTaskItem) -> Unit)? = null
+    onOpen: ((DownloadTaskItem) -> Unit)? = null,
+    onRetry: ((DownloadTaskItem) -> Unit)? = null,
+    retrying: Boolean = false
 ) {
     val statusColor = when (item.status) {
         DownloadStatus.COMPLETED -> AccentGreen
@@ -523,7 +528,6 @@ fun HistoryDownloadCard(
         DownloadStatus.PAUSED -> "Paused"
         DownloadStatus.ACTIVE -> "Downloading"
     }
-    val context = LocalContext.current
 
     ConsoleCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)) {
         Row(
@@ -574,19 +578,9 @@ fun HistoryDownloadCard(
 
             if (item.status == DownloadStatus.FAILED) {
                 ConsoleSecondaryButton(
-                    text = "Retry",
-                    onClick = {
-                        DownloadForegroundService.enqueueDownload(
-                            context = context,
-                            title = item.title,
-                            url = item.url,
-                            streamUrl = item.streamUrl,
-                            resolution = item.resolution,
-                            containerExt = item.containerExt,
-                            startSecs = item.startSecs,
-                            endSecs = item.endSecs
-                        )
-                    },
+                    text = if (retrying) "Retrying..." else "Retry",
+                    onClick = { onRetry?.invoke(item) },
+                    enabled = !retrying && onRetry != null,
                     textColor = AccentGreen,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                 )
@@ -640,8 +634,7 @@ fun looksLikeSupportedPreviewUrl(raw: String): Boolean {
             lower.contains("/video/") ||
             lower.contains("/clips/") ||
             lower.contains("/clip/") ||
-            lower.contains("clip=") ||
-            lower.contains("video=")
+            lower.contains("clip=")
         )
     val isDirect = (lower.startsWith("http://") || lower.startsWith("https://")) &&
         (lower.contains(".m3u8") || lower.contains(".mp4"))
@@ -689,16 +682,52 @@ fun parseVodMetaJson(root: JSONObject): VodMetaUi {
     )
 }
 
+private const val MAX_THUMBNAIL_BYTES = 6L * 1024 * 1024
+
+private val thumbnailHttpClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+        .connectTimeout(7, TimeUnit.SECONDS)
+        .readTimeout(7, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+}
+
+private class CappedStream(input: InputStream, private val maxBytes: Long) : FilterInputStream(input) {
+    private var bytesRead = 0L
+
+    override fun read(): Int {
+        val b = super.read()
+        if (b >= 0 && ++bytesRead > maxBytes) throw IOException("Thumbnail exceeded $maxBytes bytes")
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = super.read(b, off, len)
+        if (n > 0) {
+            bytesRead += n
+            if (bytesRead > maxBytes) throw IOException("Thumbnail exceeded $maxBytes bytes")
+        }
+        return n
+    }
+}
+
 fun fetchThumbnailBitmap(url: String): ImageBitmap? {
     return try {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 7000
-        conn.readTimeout = 7000
-        conn.instanceFollowRedirects = true
-        conn.setRequestProperty("Origin", "https://kick.com")
-        conn.setRequestProperty("Referer", "https://kick.com/")
-        conn.inputStream.use { stream ->
-            BitmapFactory.decodeStream(stream)?.asImageBitmap()
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+            .header("Origin", "https://kick.com")
+            .header("Referer", "https://kick.com/")
+            .build()
+        thumbnailHttpClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val body = resp.body ?: return null
+            if (body.contentLength() > MAX_THUMBNAIL_BYTES) return null
+            body.byteStream().use { stream ->
+                CappedStream(stream, MAX_THUMBNAIL_BYTES).use { capped ->
+                    BitmapFactory.decodeStream(capped)?.asImageBitmap()
+                }
+            }
         }
     } catch (_: Exception) {
         null
@@ -811,6 +840,8 @@ fun computeEffectiveSliceSecs(
     val end = parseHmsToSecs(endText)
     val isSliced = start != null || end != null
     val effective = when {
+        start != null && end != null && fullSecs != null && minOf(end, fullSecs) > start ->
+            minOf(end, fullSecs) - start
         start != null && end != null && end > start -> end - start
         start == null && end != null && end > 0.0 -> fullSecs?.let { minOf(end, it) } ?: end
         start != null && end == null && fullSecs != null && fullSecs > start -> fullSecs - start

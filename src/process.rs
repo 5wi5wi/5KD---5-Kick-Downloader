@@ -1,10 +1,10 @@
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 #[cfg(not(target_os = "android"))]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 #[cfg(not(target_os = "android"))]
 use std::sync::mpsc::Sender;
 #[cfg(not(target_os = "android"))]
@@ -23,6 +23,21 @@ pub fn spawn_worker<F>(label: &'static str, tx: Sender<WorkerEvent>, notifier: U
 where
     F: FnOnce() + Send + 'static,
 {
+    let _ = spawn_worker_handle(label, tx, notifier, f);
+}
+
+/// Same as [`spawn_worker`], but hands back the thread handle so a caller can join it
+/// (used to drain yt-dlp's stderr before reporting the job as finished).
+#[cfg(not(target_os = "android"))]
+pub fn spawn_worker_handle<F>(
+    label: &'static str,
+    tx: Sender<WorkerEvent>,
+    notifier: UiNotifier,
+    f: F,
+) -> thread::JoinHandle<()>
+where
+    F: FnOnce() + Send + 'static,
+{
     thread::spawn(move || {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
             let msg = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -38,7 +53,7 @@ where
             )));
             notifier.wake_immediate();
         }
-    });
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -47,6 +62,8 @@ mod win_proc {
     use std::mem::{size_of, transmute, zeroed};
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
     const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
     const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
 
@@ -76,6 +93,8 @@ mod win_proc {
             b_inherit_handle: i32,
             dw_process_id: u32,
         ) -> *mut c_void;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
@@ -144,6 +163,59 @@ mod win_proc {
                 }
             }
             any_ok
+        }
+    }
+
+    /// Synchronously terminates `root_pid` and its descendants.
+    ///
+    /// `TerminateProcess` only *requests* termination: the kernel finishes tearing the
+    /// process down asynchronously, and until it does the process still owns its file
+    /// handles. Each handle is therefore waited on before it is closed, so when this
+    /// returns the targets have released `.part` files and the caller may delete them.
+    pub fn kill_process_tree(root_pid: u32) {
+        if root_pid <= 1 {
+            return;
+        }
+        let mut pids = collect_process_tree(root_pid);
+        // Children first: after the root dies its children are re-parented, and this
+        // snapshot is the only remaining way to find them.
+        pids.reverse();
+        let mut handles: Vec<*mut c_void> = Vec::with_capacity(pids.len());
+        for pid in pids {
+            // safety: `OpenProcess` returns NULL on failure (checked below) and otherwise a
+            // handle this function owns; both calls only read the plain `u32` rights mask
+            // and never dereference a pointer.
+            let synchronized =
+                unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+            // safety: identical contract, narrower access mask; used only when the
+            // SYNCHRONIZE-bearing open above failed.
+            let handle = if synchronized.is_null() {
+                unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) }
+            } else {
+                synchronized
+            };
+            if handle.is_null() {
+                continue;
+            }
+            // safety: `handle` is non-null and was opened with PROCESS_TERMINATE, so the
+            // call has the required right. It returns only an i32 status, which is ignored
+            // because a failed terminate leaves the process alive and `handle` is still
+            // closed by the loop below.
+            unsafe {
+                let _ = TerminateProcess(handle, 1);
+            }
+            handles.push(handle);
+        }
+        for handle in handles {
+            // safety: `handle` came from a successful `OpenProcess` above and appears in
+            // this vector exactly once, so it is closed exactly once here; `WaitForSingleObject`
+            // on a process handle opened with SYNCHRONIZE blocks until the kernel has finished
+            // process teardown (returns immediately if already signalled), returning
+            // WAIT_FAILED for terminate-only handles that lack the SYNCHRONIZE right.
+            unsafe {
+                let _ = WaitForSingleObject(handle, 2000);
+                CloseHandle(handle);
+            }
         }
     }
 }
@@ -256,24 +328,19 @@ pub fn kill_process_tree_by_pid(pid: u32) {
 }
 
 pub fn kill_process_by_pid(pid: u32) {
-    let pid_str = pid.to_string();
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid_str])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        win_proc::kill_process_tree(pid);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     {
-        let _ = Command::new("kill")
-            .args(["-9", &pid_str])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        // Direct `kill(2)` on the process group: no `/bin/kill` child to reap, and it
+        // returns only after the kernel has signalled the group.
+        unix_proc::kill_process_group(pid);
+    }
+    #[cfg(all(not(target_os = "windows"), not(unix)))]
+    {
+        let _ = pid;
     }
 }
 
@@ -296,7 +363,7 @@ pub fn open_output_folder(folder: &str, saved_file: Option<&str>) {
         if let Some(file) = saved_file {
             if !file.is_empty() && Path::new(file).exists() {
                 let _ = Command::new("explorer")
-                    .arg(format!("/select,{}", file))
+                    .raw_arg(format!("/select,\"{}\"", file))
                     .spawn();
                 return;
             }

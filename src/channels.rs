@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 
+use crate::extract::get_kick_json;
+
 const MAX_SEEN_IDS: usize = 4000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,11 +57,20 @@ pub struct ChannelsState {
 }
 
 pub fn normalize_slug(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_start_matches('@').trim_end_matches('/');
+    // Drop `?query` / `#fragment` first so pasted channel URLs still validate as slugs.
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('@')
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
     }
-    let slug = if let Some(rest) = trimmed.split("kick.com/").nth(1) {
+    let lower = trimmed.to_ascii_lowercase();
+    let slug = if let Some(idx) = lower.find("kick.com/") {
+        let rest = &trimmed[idx + "kick.com/".len()..];
         rest.split('/').next().unwrap_or_default()
     } else {
         trimmed.split('/').next().unwrap_or_default()
@@ -150,33 +161,39 @@ pub fn take_new(channel: &mut FollowedChannel, items: &[ChannelItem], seed: bool
 }
 
 pub fn fetch_channel_items(slug: &str) -> Result<Vec<ChannelItem>, String> {
-    let client = crate::extract::shared_http_client()?;
-    let mut items = Vec::new();
-    let mut errors = Vec::new();
     let vod_url = format!("https://kick.com/api/v2/channels/{}/videos", slug);
-    match client.get(&vod_url).send() {
-        Ok(response) if response.status().is_success() => match response.json::<Value>() {
-            Ok(value) => items.extend(parse_vod_items(slug, &value)),
-            Err(error) => errors.push(format!("invalid VOD response: {}", error)),
-        },
-        Ok(response) => errors.push(format!("videos request failed: HTTP {}", response.status())),
-        Err(error) => errors.push(format!("videos request failed: {}", error)),
-    }
-
     let clip_url = format!("https://kick.com/api/v2/channels/{}/clips", slug);
-    match client.get(&clip_url).send() {
-        Ok(response) if response.status().is_success() => match response.json::<Value>() {
-            Ok(value) => items.extend(parse_clip_items(slug, &value)),
-            Err(error) => errors.push(format!("invalid clips response: {}", error)),
-        },
-        Ok(response) => errors.push(format!("clips request failed: HTTP {}", response.status())),
-        Err(error) => errors.push(format!("clips request failed: {}", error)),
-    }
+    let videos = fetch_channel_endpoint(&vod_url, "videos", |value| parse_vod_items(slug, value));
+    let clips = fetch_channel_endpoint(&clip_url, "clips", |value| parse_clip_items(slug, value));
+    merge_channel_items(videos, clips)
+}
 
-    if items.is_empty() && !errors.is_empty() {
-        Err(errors.join("; "))
-    } else {
-        Ok(items)
+/// Fetches one channel endpoint through the shared Kick API path (curl/proxy fallback).
+fn fetch_channel_endpoint(
+    url: &str,
+    label: &str,
+    parse: impl FnOnce(&Value) -> Vec<ChannelItem>,
+) -> Result<Vec<ChannelItem>, String> {
+    let client = crate::extract::shared_http_client()
+        .map_err(|error| format!("{} request failed: {}", label, error))?;
+    let (value, _) =
+        get_kick_json(client, url, None).map_err(|error| format!("{} request failed: {}", label, error))?;
+    Ok(parse(&value))
+}
+
+/// Both endpoints must succeed: a partial seeding poll would mark only half the catalogue as
+/// seen and mass-download the remaining backlog on the next poll.
+fn merge_channel_items(
+    videos: Result<Vec<ChannelItem>, String>,
+    clips: Result<Vec<ChannelItem>, String>,
+) -> Result<Vec<ChannelItem>, String> {
+    match (videos, clips) {
+        (Ok(mut videos), Ok(clips)) => {
+            videos.extend(clips);
+            Ok(videos)
+        }
+        (Err(videos), Err(clips)) => Err(format!("{}; {}", videos, clips)),
+        (Err(error), _) | (_, Err(error)) => Err(error),
     }
 }
 
@@ -223,7 +240,7 @@ pub fn save_channels(state: &ChannelsState) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json)
         .map_err(|error| format!("could not write channel state: {}", error))?;
-    std::fs::rename(&tmp, &path)
+    crate::session::rename_with_retry(&tmp, &path)
         .map_err(|error| format!("could not commit channel state: {}", error))
 }
 
@@ -247,8 +264,35 @@ mod tests {
             normalize_slug("https://kick.com/xqc/videos?tab=1"),
             Some("xqc".to_string())
         );
+        assert_eq!(
+            normalize_slug("https://Kick.com/XQC?tab=videos"),
+            Some("xqc".to_string())
+        );
+        assert_eq!(
+            normalize_slug("kick.com/xqc#clips"),
+            Some("xqc".to_string())
+        );
+        assert_eq!(normalize_slug("xqc?tab=videos"), Some("xqc".to_string()));
         assert_eq!(normalize_slug("   "), None);
         assert_eq!(normalize_slug("bad slug"), None);
+    }
+
+    #[test]
+    fn partial_channel_seed_failure_fails_whole_poll() {
+        assert!(merge_channel_items(
+            Err("videos request failed: HTTP 403".to_string()),
+            Ok(vec![item("clip:1")]),
+        )
+        .is_err());
+        assert!(merge_channel_items(
+            Ok(vec![item("vod:1")]),
+            Err("clips request failed: HTTP 500".to_string()),
+        )
+        .is_err());
+
+        let merged =
+            merge_channel_items(Ok(vec![item("vod:1")]), Ok(vec![item("clip:1")])).unwrap();
+        assert_eq!(merged.len(), 2);
     }
 
     #[test]

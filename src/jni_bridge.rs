@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,7 +7,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
-use jni::sys::{jboolean, jdouble, jfloat, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use serde::Serialize;
 
@@ -29,15 +30,51 @@ fn active_flags() -> &'static Mutex<HashMap<i64, DownloadFlags>> {
 static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
 static BRIDGE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
 
-fn ensure_jni_cached(env: &mut JNIEnv, _class: &JClass) {
-    let _ = JAVA_VM.get_or_init(|| env.get_java_vm().expect("JavaVM"));
-    if BRIDGE_CLASS.get().is_none() {
-        if let Ok(cls) = env.find_class("com/fivekd/app/RustBridge") {
-            if let Ok(gref) = env.new_global_ref(cls) {
+fn cache_bridge_class(env: &mut JNIEnv) {
+    if BRIDGE_CLASS.get().is_some() {
+        return;
+    }
+    // Failed lookups throw; ART needs a clean exception state when control returns,
+    // so swallow and let `ensure_jni_cached` retry on the next entry.
+    match env.find_class("com/fivekd/app/RustBridge") {
+        Ok(cls) => match env.new_global_ref(cls) {
+            Ok(gref) => {
                 let _ = BRIDGE_CLASS.set(gref);
             }
+            Err(_) => {
+                let _ = env.exception_clear();
+            }
+        },
+        Err(_) => {
+            let _ = env.exception_clear();
         }
     }
+}
+
+fn ensure_jni_cached(env: &mut JNIEnv, _class: &JClass) {
+    if JAVA_VM.get().is_none() {
+        if let Ok(vm) = env.get_java_vm() {
+            let _ = JAVA_VM.set(vm);
+        }
+    }
+    cache_bridge_class(env);
+}
+
+/// Runs once on an attached thread from `System.loadLibrary("five_kd")`. Owns the
+/// `JavaVM` cache and the `RustBridge` global reference, so no other JNI entry
+/// point needs a fallible VM lookup or a panicking `expect`.
+#[no_mangle]
+pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
+    // A panic here would abort the VM just as surely as one in a native method.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = JAVA_VM.set(vm);
+        if let Some(vm) = JAVA_VM.get() {
+            if let Ok(mut env) = vm.get_env() {
+                cache_bridge_class(&mut env);
+            }
+        }
+    }));
+    jni::sys::JNI_VERSION_1_6
 }
 
 /// Calls Kotlin `RustBridge.httpGetText(url)` which uses Android's BoringSSL/OkHttp + WebView stack
@@ -140,22 +177,36 @@ fn rust_to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
 
 #[no_mangle]
 pub extern "system" fn Java_com_fivekd_app_RustBridge_getAppVersion<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     class: JClass<'local>,
 ) -> jstring {
-    let mut env = env;
-    ensure_jni_cached(&mut env, &class);
-    rust_to_jstring(&mut env, APP_VERSION)
+    match catch_unwind(AssertUnwindSafe(|| {
+        ensure_jni_cached(&mut env, &class);
+        rust_to_jstring(&mut env, APP_VERSION)
+    })) {
+        Ok(out) => out,
+        Err(_) => {
+            let _ = env.exception_clear();
+            rust_to_jstring(&mut env, "")
+        }
+    }
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_fivekd_app_RustBridge_getGithubRepo<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     class: JClass<'local>,
 ) -> jstring {
-    let mut env = env;
-    ensure_jni_cached(&mut env, &class);
-    rust_to_jstring(&mut env, GITHUB_REPO)
+    match catch_unwind(AssertUnwindSafe(|| {
+        ensure_jni_cached(&mut env, &class);
+        rust_to_jstring(&mut env, GITHUB_REPO)
+    })) {
+        Ok(out) => out,
+        Err(_) => {
+            let _ = env.exception_clear();
+            rust_to_jstring(&mut env, "")
+        }
+    }
 }
 
 #[no_mangle]
@@ -164,8 +215,23 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_extractVodInfo<'local>(
     class: JClass<'local>,
     url: JString<'local>,
 ) -> jstring {
-    ensure_jni_cached(&mut env, &class);
-    let raw_url = jstring_to_rust(&mut env, url);
+    match catch_unwind(AssertUnwindSafe(|| {
+        extract_vod_info_impl(&mut env, &class, url)
+    })) {
+        Ok(out) => out,
+        Err(_) => {
+            let _ = env.exception_clear();
+            rust_to_jstring(
+                &mut env,
+                r#"{"ok":false,"meta":null,"error":"Native panic in extractVodInfo","logs":[]}"#,
+            )
+        }
+    }
+}
+
+fn extract_vod_info_impl(env: &mut JNIEnv, class: &JClass, url: JString) -> jstring {
+    ensure_jni_cached(env, class);
+    let raw_url = jstring_to_rust(env, url);
     let (tx, rx) = mpsc::channel::<WorkerEvent>();
 
     let res = extract_kick_vod(&raw_url, &tx);
@@ -187,7 +253,7 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_extractVodInfo<'local>(
             if meta.duration_secs.is_none() {
                 meta.duration_secs = probe.duration_secs;
             }
-            if meta.duration_formatted == "Full VOD" {
+            if meta.duration_formatted == "Full VOD" || meta.duration_formatted == "Live/VOD" {
                 if let Some(secs) = meta.duration_secs.filter(|&s| s.is_finite() && s > 0.0) {
                     let s = secs.round() as u64;
                     meta.duration_formatted = format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60);
@@ -233,12 +299,15 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_extractVodInfo<'local>(
     };
 
     let json = serde_json::to_string(&payload).unwrap_or_else(|e| {
-        format!(
-            r#"{{"ok":false,"meta":null,"error":"Serialization failed: {}","logs":[]}}"#,
-            e
-        )
+        serde_json::json!({
+            "ok": false,
+            "meta": null,
+            "error": format!("Serialization failed: {}", e),
+            "logs": [],
+        })
+        .to_string()
     });
-    rust_to_jstring(&mut env, &json)
+    rust_to_jstring(env, &json)
 }
 
 #[no_mangle]
@@ -253,10 +322,42 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_startDownload<'local>(
     output_path: JString<'local>,
     callback: JObject<'local>,
 ) -> jboolean {
-    ensure_jni_cached(&mut env, &class);
-    let url = jstring_to_rust(&mut env, stream_url);
-    let res_str = jstring_to_rust(&mut env, resolution);
-    let out_path = jstring_to_rust(&mut env, output_path);
+    match catch_unwind(AssertUnwindSafe(|| {
+        start_download_impl(
+            &mut env,
+            &class,
+            id,
+            stream_url,
+            resolution,
+            start_secs,
+            end_secs,
+            output_path,
+            &callback,
+        )
+    })) {
+        Ok(success) => success,
+        Err(_) => {
+            let _ = env.exception_clear();
+            JNI_FALSE
+        }
+    }
+}
+
+fn start_download_impl(
+    env: &mut JNIEnv,
+    class: &JClass,
+    id: jlong,
+    stream_url: JString,
+    resolution: JString,
+    start_secs: jdouble,
+    end_secs: jdouble,
+    output_path: JString,
+    callback: &JObject,
+) -> jboolean {
+    ensure_jni_cached(env, class);
+    let url = jstring_to_rust(env, stream_url);
+    let res_str = jstring_to_rust(env, resolution);
+    let out_path = jstring_to_rust(env, output_path);
     let res = Resolution::from_short_label(&res_str);
 
     let start_opt = if start_secs >= 0.0 && start_secs.is_finite() {
@@ -269,6 +370,17 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_startDownload<'local>(
     } else {
         None
     };
+
+    // `hls_download` calls these from its worker threads after this JNI frame has
+    // returned; a local ref would dangle, so hold a global ref instead.
+    let cb = match env.new_global_ref(callback) {
+        Ok(gref) => Some(gref),
+        Err(_) => {
+            let _ = env.exception_clear();
+            None
+        }
+    };
+    let vm = JAVA_VM.get();
 
     let pause_flag = Arc::new(AtomicBool::new(false));
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -283,7 +395,6 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_startDownload<'local>(
         );
     }
 
-    let jvm = env.get_java_vm().ok();
     let result = catch_unwind(AssertUnwindSafe(|| {
         download_hls_to_file(
             &url,
@@ -294,12 +405,12 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_startDownload<'local>(
             &pause_flag,
             &cancel_flag,
             |progress, status| {
-                if let Some(ref vm) = jvm {
-                    if let Ok(mut cb_env) = vm.get_env() {
+                if let (Some(vm), Some(cb)) = (vm, cb.as_ref()) {
+                    if let Ok(mut cb_env) = vm.attach_current_thread() {
                         let _ = cb_env.with_local_frame(8, |frame_env| -> jni::errors::Result<()> {
                             let jstatus = frame_env.new_string(status)?;
                             let _ = frame_env.call_method(
-                                &callback,
+                                cb.as_obj(),
                                 "onProgress",
                                 "(JFLjava/lang/String;)V",
                                 &[
@@ -313,16 +424,19 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_startDownload<'local>(
                             }
                             Ok(())
                         });
+                        if cb_env.exception_check().unwrap_or(false) {
+                            let _ = cb_env.exception_clear();
+                        }
                     }
                 }
             },
             |line| {
-                if let Some(ref vm) = jvm {
-                    if let Ok(mut cb_env) = vm.get_env() {
+                if let (Some(vm), Some(cb)) = (vm, cb.as_ref()) {
+                    if let Ok(mut cb_env) = vm.attach_current_thread() {
                         let _ = cb_env.with_local_frame(8, |frame_env| -> jni::errors::Result<()> {
                             let jline = frame_env.new_string(line)?;
                             let _ = frame_env.call_method(
-                                &callback,
+                                cb.as_obj(),
                                 "onLog",
                                 "(Ljava/lang/String;)V",
                                 &[JValue::Object(&jline)],
@@ -332,6 +446,9 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_startDownload<'local>(
                             }
                             Ok(())
                         });
+                        if cb_env.exception_check().unwrap_or(false) {
+                            let _ = cb_env.exception_clear();
+                        }
                     }
                 }
             },
@@ -350,7 +467,7 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_startDownload<'local>(
                 env.new_string(&out_path),
             ) {
                 let _ = env.call_method(
-                    &callback,
+                    callback,
                     "onFinished",
                     "(JZLjava/lang/String;Ljava/lang/String;)V",
                     &[
@@ -360,13 +477,16 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_startDownload<'local>(
                         JValue::Object(&jpath),
                     ],
                 );
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
             }
             JNI_TRUE
         }
         Err(err) => {
             if let (Ok(jmsg), Ok(jpath)) = (env.new_string(&err), env.new_string("")) {
                 let _ = env.call_method(
-                    &callback,
+                    callback,
                     "onFinished",
                     "(JZLjava/lang/String;Ljava/lang/String;)V",
                     &[
@@ -376,6 +496,9 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_startDownload<'local>(
                         JValue::Object(&jpath),
                     ],
                 );
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
             }
             JNI_FALSE
         }
@@ -388,11 +511,13 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_pauseDownload<'local>(
     _class: JClass<'local>,
     id: jlong,
 ) {
-    if let Ok(map) = active_flags().lock() {
-        if let Some(flags) = map.get(&id) {
-            flags.pause.store(true, Ordering::SeqCst);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(map) = active_flags().lock() {
+            if let Some(flags) = map.get(&id) {
+                flags.pause.store(true, Ordering::SeqCst);
+            }
         }
-    }
+    }));
 }
 
 #[no_mangle]
@@ -401,11 +526,13 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_resumeDownload<'local>(
     _class: JClass<'local>,
     id: jlong,
 ) {
-    if let Ok(map) = active_flags().lock() {
-        if let Some(flags) = map.get(&id) {
-            flags.pause.store(false, Ordering::SeqCst);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(map) = active_flags().lock() {
+            if let Some(flags) = map.get(&id) {
+                flags.pause.store(false, Ordering::SeqCst);
+            }
         }
-    }
+    }));
 }
 
 #[no_mangle]
@@ -414,10 +541,12 @@ pub extern "system" fn Java_com_fivekd_app_RustBridge_cancelDownload<'local>(
     _class: JClass<'local>,
     id: jlong,
 ) {
-    if let Ok(map) = active_flags().lock() {
-        if let Some(flags) = map.get(&id) {
-            flags.cancel.store(true, Ordering::SeqCst);
-            flags.pause.store(false, Ordering::SeqCst);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(map) = active_flags().lock() {
+            if let Some(flags) = map.get(&id) {
+                flags.cancel.store(true, Ordering::SeqCst);
+                flags.pause.store(false, Ordering::SeqCst);
+            }
         }
-    }
+    }));
 }
